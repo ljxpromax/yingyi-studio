@@ -1,4 +1,4 @@
-# 影译 Studio 0.3 桌面版
+# 影译 Studio 0.3.1 桌面版
 
 双击 `影译 Studio.exe` 或桌面“影译 Studio”快捷方式。
 

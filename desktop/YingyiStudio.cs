@@ -21,8 +21,9 @@ using Microsoft.Web.WebView2.WinForms;
 [assembly: AssemblyTitle("影译 Studio")]
 [assembly: AssemblyDescription("本地影视翻译配音工作台")]
 [assembly: AssemblyProduct("影译 Studio")]
-[assembly: AssemblyVersion("0.3.0.0")]
-[assembly: AssemblyFileVersion("0.3.0.0")]
+[assembly: AssemblyVersion("0.3.1.0")]
+[assembly: AssemblyFileVersion("0.3.1.0")]
+[assembly: AssemblyInformationalVersion("0.3.1")]
 
 internal static class Program
 {
@@ -255,7 +256,7 @@ internal sealed class StudioWindow : Form
         ToolStripMenuItem help = new ToolStripMenuItem("帮助");
         help.DropDownItems.Add("使用说明", null, delegate { Process.Start(new ProcessStartInfo(Path.Combine(Program.Root, "README.md")) { UseShellExecute = true }); });
         help.DropDownItems.Add("打开运行日志", null, delegate { OpenFolder(Path.Combine(Program.Root, "data", "desktop")); });
-        help.DropDownItems.Add("关于影译 Studio", null, delegate { MessageBox.Show(this, "影译 Studio 0.3 桌面版\n\n英文电影 → 中文配音电影。\n普通中文声音 · 本地处理 · MP4 成片。\n\n自动结果为待听审初稿，暂未保留原片背景声。\n人物音色模拟为后续阶段。", "关于", MessageBoxButtons.OK, MessageBoxIcon.Information); });
+        help.DropDownItems.Add("关于影译 Studio", null, delegate { MessageBox.Show(this, "影译 Studio " + Application.ProductVersion + " 桌面版\n\n英文电影 → 中文配音电影。\n普通中文声音 · 本地处理 · MP4 成片。\n\n自动结果为待听审初稿，暂未保留原片背景声。\n人物音色模拟为后续阶段。", "关于", MessageBoxButtons.OK, MessageBoxIcon.Information); });
         menu.Items.Add(file); menu.Items.Add(help); MainMenuStrip = menu;
         StatusStrip bottom = new StatusStrip { BackColor = Color.FromArgb(247, 248, 244) };
         bottom.Items.Add(status);
