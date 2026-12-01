@@ -234,7 +234,6 @@ function renderJob() {
   const progress = Math.max(0, Math.min(100, Number(job.progress) || 0));
   $("#job-percent").textContent = `${progress}%`;
   $("#job-progress").style.width = `${progress}%`;
-  renderControls();
 }
 function renderProject() {
   const p = state.project;
@@ -438,18 +437,33 @@ function startPolling() {
   stopPolling();
   const token = state.pollToken, id = state.project?.id;
   if (!id || !running()) return;
+  const url = `/api/projects/${encodeURIComponent(id)}`;
   const poll = async () => {
     if (token !== state.pollToken || state.project?.id !== id) return;
     try {
-      const project = normalizeProject(await api(`/api/projects/${encodeURIComponent(id)}`));
+      const job = await api(`${url}/job`);
       if (token !== state.pollToken || state.project?.id !== id) return;
-      if (!state.dirty && !state.savePromise) state.project = project;
+      if (job.status === "running") {
+        const previous = state.project.job;
+        state.project.job = job;
+        renderJob();
+        if (previous?.action !== job.action || previous?.stage !== job.stage) renderControls();
+        state.polling = setTimeout(poll, 1500);
+        return;
+      }
+
+      const project = normalizeProject(await api(url));
+      if (token !== state.pollToken || state.project?.id !== id) return;
+      const canReplace = !state.dirty && !state.savePromise;
+      if (canReplace) state.project = project;
       else state.project.job = project.job;
-      renderJob();
       if (project.job?.status === "running") {
+        renderJob();
+        renderControls();
         state.polling = setTimeout(poll, 1500);
       } else {
-        if (!state.dirty) { renderProject(); updateSummary(project); }
+        if (canReplace) { renderProject(); updateSummary(project); }
+        else { renderJob(); renderControls(); }
         if (project.job?.status === "failed") toast(project.job.error || project.job.message || "任务未完成，请检查设置后重试。", true);
         else if (project.job?.action === "chinese-movie") {
           toast("中文版电影已生成。可播放或下载 MP4，机器翻配初稿请先听审。");

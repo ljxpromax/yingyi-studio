@@ -17,6 +17,7 @@ import subprocess
 import tempfile
 import threading
 import wave
+from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
@@ -32,6 +33,9 @@ _MAX_REFERENCE_BYTES = 10 * 1024 * 1024
 _COLORS = ("#a896f1", "#56c7bb", "#efbb72", "#ee91b3", "#7ca9e8", "#b5cc77")
 _WHISPER_MODELS: dict[str, object] = {}
 _WHISPER_LOCK = threading.Lock()
+_LOCAL_SAMPLE_RATE = 16_000
+_LOCAL_CORE_SECONDS = 120
+_LOCAL_OVERLAP_SECONDS = 3
 _ALLOWED_LOCAL_MODELS = {
     "tiny.en", "base.en", "small.en", "medium.en", "small", "medium", "large-v3"
 }
@@ -196,19 +200,41 @@ def _mark_overlaps(segments: list[dict]) -> None:
             furthest = segment
 
 
-def _load_local_wave(path: Path):
-    """Read our FFmpeg-normalized WAV directly, avoiding PyAV API version drift."""
+def _local_wave_chunks(path: Path):
+    """Read bounded, overlapping PCM windows without materializing the whole WAV."""
     import numpy as np
+
+    core_frames = _LOCAL_CORE_SECONDS * _LOCAL_SAMPLE_RATE
+    overlap_frames = _LOCAL_OVERLAP_SECONDS * _LOCAL_SAMPLE_RATE
+    frames_per_ms = _LOCAL_SAMPLE_RATE // 1000
     try:
         with wave.open(str(path), "rb") as audio:
             if (audio.getnchannels(), audio.getsampwidth(), audio.getframerate(), audio.getcomptype()) != (
-                1, 2, 16000, "NONE"
+                1, 2, _LOCAL_SAMPLE_RATE, "NONE"
             ):
                 raise ProviderError("本地识别需要 16 kHz 单声道 PCM16 音轨，请重新提取音频。")
-            frames = audio.readframes(audio.getnframes())
-            if not frames or len(frames) != audio.getnframes() * 2:
+            frame_count = audio.getnframes()
+            if not frame_count:
                 raise ProviderError("本地识别音轨为空或不完整，请重新提取音频。")
-        return np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0
+            total_ms = (frame_count + frames_per_ms - 1) // frames_per_ms
+            for core_start in range(0, frame_count, core_frames):
+                core_end = core_start + core_frames
+                if frame_count - core_end <= overlap_frames:
+                    core_end = frame_count
+                read_start = max(0, core_start - overlap_frames)
+                read_end = min(frame_count, core_end + overlap_frames)
+                audio.setpos(read_start)
+                frames = audio.readframes(read_end - read_start)
+                if len(frames) != (read_end - read_start) * 2:
+                    raise ProviderError("本地识别音轨为空或不完整，请重新提取音频。")
+                waveform = np.frombuffer(frames, dtype="<i2").astype(np.float32)
+                waveform *= 1.0 / 32768.0
+                del frames
+                retained_ms = (core_start // frames_per_ms, (core_end + frames_per_ms - 1) // frames_per_ms)
+                yield waveform, read_start // frames_per_ms, retained_ms, total_ms
+                del waveform
+                if core_end == frame_count:
+                    break
     except ProviderError:
         raise
     except (wave.Error, EOFError, OSError):
@@ -262,9 +288,8 @@ def _ends_sentence(text: str) -> bool:
     return not bool(re.fullmatch(r"(?:[A-Za-z]\.)+", token))
 
 
-def _local_utterances(items):
-    """Group words across decoder segments by sentence endings and real pauses."""
-    pending = None
+def _local_spans(items, offset_ms: int = 0, retained_ms: tuple[int, int] | None = None):
+    """Translate model-relative timestamps and keep each overlap word in one core."""
     for item in items:
         text = item.text.strip()
         if not text:
@@ -281,30 +306,44 @@ def _local_utterances(items):
         ):
             flags.append("识别置信度偏低，请核对原音")
         words = _local_word_rows(item, text, start, end)
-        if words is None:
-            if pending:
-                yield pending
-                pending = None
+        if words is not None:
+            flags.append("本地识别词时间估计，非强制对齐，请听审同步")
+        spans = words if words is not None else [{"start_ms": start, "end_ms": end, "text": text, "prefix": ""}]
+        for span in spans:
+            span_start = span["start_ms"] + offset_ms
+            span_end = span["end_ms"] + offset_ms
+            midpoint = (span_start + span_end) // 2
+            if retained_ms is not None and not retained_ms[0] <= midpoint < retained_ms[1]:
+                continue
+            yield {
+                "start_ms": span_start, "end_ms": span_end, "text": span["text"],
+                "prefix": " " if span.get("first") else span["prefix"],
+                "whole": words is None, "flags": flags,
+            }
+
+
+def _local_utterances(spans):
+    """Group recognized words across decoder segments and overlapping windows."""
+    pending = None
+    for span in spans:
+        start, end, text = span["start_ms"], span["end_ms"], span["text"]
+        flags = span["flags"]
+        if pending and (span["whole"] or start - pending["end_ms"] >= 650 or
+                        start < pending["end_ms"] or len(pending["text"]) + len(text) + 1 > 8000):
+            yield pending
+            pending = None
+        if span["whole"]:
             yield {"start_ms": start, "end_ms": end, "text": text, "flags": flags}
             continue
-        flags.append("本地识别词时间估计，非强制对齐，请听审同步")
-        for word in words:
-            if pending and (word["start_ms"] - pending["end_ms"] >= 650 or
-                            word["start_ms"] < pending["end_ms"] or
-                            len(pending["text"]) + len(word["text"]) + 1 > 8000):
-                yield pending
-                pending = None
-            if pending is None:
-                pending = {"start_ms": word["start_ms"], "end_ms": word["end_ms"],
-                           "text": word["text"], "flags": list(flags)}
-            else:
-                prefix = " " if word["first"] else word["prefix"]
-                pending["text"] += prefix + word["text"]
-                pending["end_ms"] = word["end_ms"]
-                pending["flags"] = list(dict.fromkeys(pending["flags"] + flags))
-            if _ends_sentence(word["text"]):
-                yield pending
-                pending = None
+        if pending is None:
+            pending = {"start_ms": start, "end_ms": end, "text": text, "flags": list(flags)}
+        else:
+            pending["text"] += span["prefix"] + text
+            pending["end_ms"] = end
+            pending["flags"] = list(dict.fromkeys(pending["flags"] + flags))
+        if _ends_sentence(text):
+            yield pending
+            pending = None
     if pending:
         yield pending
 
@@ -317,38 +356,51 @@ def _transcribe_local(source: Path, folder: Path, settings: dict, progress: Prog
         raise ProviderError("本地识别模型无效，请在设置中选择支持的 Whisper 模型。")
     work = folder / "work"
     work.mkdir(parents=True, exist_ok=True)
-    audio = work / "transcription.wav"
-    progress(5, "正在本机提取英文音轨")
-    media.extract_audio(source, audio)
-    waveform = _load_local_wave(audio)
-    progress(12, "正在加载本地识别模型；首次使用需联网下载模型权重")
+    segments = []
     try:
         from faster_whisper import WhisperModel
-        # Serialize CPU inference and keep one model resident to avoid memory spikes.
-        with _WHISPER_LOCK:
-            if model_name not in _WHISPER_MODELS:
-                _WHISPER_MODELS.clear()
-                _WHISPER_MODELS[model_name] = WhisperModel(
-                    model_name, device="cpu", compute_type="int8",
-                    download_root=str(Path(__file__).resolve().parents[1] / "data" / "models"),
-                )
-            model = _WHISPER_MODELS[model_name]
-            progress(20, "正在本机识别；此引擎不区分说话人，结果将标为旁白")
-            iterator, info = model.transcribe(
-                waveform, language="en", beam_size=5, vad_filter=True,
-                word_timestamps=True, condition_on_previous_text=True,
-            )
-            duration = float(getattr(info, "duration", 0) or 0)
-            segments = []
-            for row in _local_utterances(iterator):
-                segments.append(_segment(len(segments) + 1, row["start_ms"], row["end_ms"],
-                                         row["text"], "narrator", row["flags"]))
-                if len(segments) > 20000:
-                    raise ProviderError("识别片段超过 20,000 条，请拆分视频后处理。")
-                if duration:
-                    progress(min(95, 20 + int(row["end_ms"] / 1000 / duration * 75)),
-                             f"已识别 {len(segments)} 条英文台词")
-    except ProviderError:
+        with tempfile.TemporaryDirectory(prefix="asr-", dir=work) as temporary:
+            audio = Path(temporary) / "transcription.wav"
+            progress(5, "正在本机提取英文音轨")
+            media.extract_audio(source, audio)
+            progress(12, "正在加载本地识别模型；首次使用需联网下载模型权重")
+            # Hold the inference lock before allocating waveform or model memory.
+            with _WHISPER_LOCK, closing(_local_wave_chunks(audio)) as chunks:
+                if model_name not in _WHISPER_MODELS:
+                    _WHISPER_MODELS.clear()
+                    _WHISPER_MODELS[model_name] = WhisperModel(
+                        model_name, device="cpu", compute_type="int8",
+                        download_root=str(_PROJECT_ROOT / "data" / "models"),
+                    )
+                model = _WHISPER_MODELS[model_name]
+                progress(20, "正在本机识别；此引擎不区分说话人，结果将标为旁白")
+                total_ms, last_percent = 0, 20
+
+                def report(position_ms: int) -> None:
+                    nonlocal last_percent
+                    percent = min(95, 20 + position_ms * 75 // total_ms)
+                    if percent > last_percent:
+                        last_percent = percent
+                        progress(percent, f"已识别 {len(segments)} 条英文台词")
+
+                def decoded_spans():
+                    nonlocal total_ms
+                    for waveform, offset_ms, retained_ms, total_ms in chunks:
+                        items, _ = model.transcribe(
+                            waveform, language="en", beam_size=5, vad_filter=True,
+                            word_timestamps=True, condition_on_previous_text=True,
+                        )
+                        yield from _local_spans(items, offset_ms, retained_ms)
+                        del items, waveform
+                        report(retained_ms[1])
+
+                for row in _local_utterances(decoded_spans()):
+                    segments.append(_segment(len(segments) + 1, row["start_ms"], row["end_ms"],
+                                             row["text"], "narrator", row["flags"]))
+                    if len(segments) > 20000:
+                        raise ProviderError("识别片段超过 20,000 条，请拆分视频后处理。")
+                    report(row["end_ms"])
+    except (ProviderError, media.MediaError):
         raise
     except Exception:
         raise ProviderError(

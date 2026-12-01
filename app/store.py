@@ -16,6 +16,7 @@ PROJECTS = DATA / "projects"
 PROJECTS.mkdir(parents=True, exist_ok=True)
 _locks: dict[str, threading.RLock] = {}
 _locks_guard = threading.Lock()
+_running_jobs: dict[str, dict] = {}
 _settings_lock = threading.RLock()
 _api_key = os.environ.get("OPENAI_API_KEY", "")
 
@@ -60,7 +61,10 @@ def read(project_id: str) -> dict:
         path = project_dir(project_id) / "project.json"
         if not path.is_file():
             raise KeyError("项目不存在")
-        return json.loads(path.read_text(encoding="utf-8"))
+        value = json.loads(path.read_text(encoding="utf-8"))
+        if job := _running_jobs.get(project_id):
+            value["job"] = job.copy()
+        return value
 
 
 def save(project: dict) -> dict:
@@ -69,6 +73,38 @@ def save(project: dict) -> dict:
         project["revision"] = project.get("revision", 0) + 1
         atomic_json(project_dir(project["id"]) / "project.json", project)
         return project
+
+
+def begin_job(project: dict) -> dict:
+    project_id = project["id"]
+    with lock(project_id):
+        save(project)
+        job = project["job"].copy()
+        _running_jobs[project_id] = job
+        return job
+
+
+def update_job(project_id: str, job: dict, **changes) -> None:
+    with lock(project_id):
+        # Late callbacks must not modify a newer job for the same project.
+        if _running_jobs.get(project_id) is job:
+            job.update(changes)
+
+
+def job_status(project_id: str) -> dict:
+    with lock(project_id):
+        if job := _running_jobs.get(project_id):
+            return job.copy()
+        return read(project_id).get("job", {})
+
+
+def finish_job(project: dict) -> None:
+    project_id = project["id"]
+    with lock(project_id):
+        try:
+            save(project)
+        finally:
+            _running_jobs.pop(project_id, None)
 
 
 def public(project: dict) -> dict:
@@ -118,11 +154,16 @@ def update_settings(value: dict) -> dict:
 def recover_interrupted_jobs() -> None:
     for project in listing():
         if project.get("job", {}).get("status") == "running":
-            value = read(project["id"])
-            value["job"] = {
-                "status": "failed", "action": value["job"].get("action", ""),
-                "progress": value["job"].get("progress", 0),
-                "message": "上次处理因服务退出而中断，可重新执行。",
-                "error": "服务已重新启动，未将中断任务标记为成功。",
-            }
-            save(value)
+            project_id = project["id"]
+            with lock(project_id):
+                if project_id in _running_jobs:
+                    continue
+                value = read(project_id)
+                if value.get("job", {}).get("status") != "running":
+                    continue
+                value["job"].update(
+                    status="failed",
+                    message="上次处理因服务退出而中断，可重新执行。",
+                    error="服务已重新启动，未将中断任务标记为成功。",
+                )
+                save(value)

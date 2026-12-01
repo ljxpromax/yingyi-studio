@@ -12,6 +12,10 @@ import subprocess
 import tempfile
 import wave
 import zipfile
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -114,26 +118,82 @@ def probe(path: Path) -> dict:
     }
 
 
-def _speech(request: dict, timeout: int = 180) -> Any:
-    powershell = shutil.which("powershell") or shutil.which("pwsh")
-    if not powershell:
-        raise MediaError("未找到 Windows PowerShell，无法使用系统音色。")
-    with tempfile.TemporaryDirectory(prefix="yingyi-speech-") as temporary:
-        request_path = Path(temporary) / "request.json"
-        request_path.write_text(json.dumps(request, ensure_ascii=False), encoding="utf-8")
-        text = _run(
-            [
-                powershell, "-NoLogo", "-NoProfile", "-NonInteractive",
-                "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass",
-                "-File", str(Path(__file__).with_name("speech.ps1").resolve()),
-                "-RequestPath", str(request_path),
-            ],
-            timeout=timeout,
-        )
+class _SpeechWorker:
+    def __init__(self) -> None:
+        self.process: subprocess.Popen[str] | None = None
+        self.io = ThreadPoolExecutor(max_workers=1, thread_name_prefix="yingyi-speech")
+
+    @staticmethod
+    def _exchange(process: subprocess.Popen[str], request: dict) -> dict:
+        assert process.stdin is not None and process.stdout is not None
+        process.stdin.write(json.dumps(request, ensure_ascii=False) + "\n")
+        process.stdin.flush()
+        return json.loads(process.stdout.readline())
+
+    def request(self, request: dict, timeout: int) -> Any:
         try:
-            return json.loads(text)
-        except json.JSONDecodeError as exc:
+            if self.process is None:
+                powershell = shutil.which("powershell") or shutil.which("pwsh")
+                if not powershell:
+                    raise MediaError("未找到 Windows PowerShell，无法使用系统音色。")
+                self.process = subprocess.Popen(
+                    [
+                        powershell, "-NoLogo", "-NoProfile", "-NonInteractive",
+                        "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass",
+                        "-File", str(Path(__file__).with_name("speech.ps1").resolve()),
+                    ],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    encoding="utf-8", creationflags=_CREATE_NO_WINDOW,
+                )
+            response = self.io.submit(self._exchange, self.process, request).result(timeout=timeout)
+        except TimeoutError as exc:
+            if self.process is not None:
+                self.process.kill()
+            raise MediaError("Windows 系统语音处理超时，请缩短台词后重试。") from exc
+        except (OSError, ValueError) as exc:
             raise MediaError("Windows 系统语音未返回有效结果。") from exc
+        if not isinstance(response, dict) or response.get("ok") is not True:
+            raise MediaError("Windows 系统语音处理失败，请检查系统音色是否可用。")
+        return response.get("value")
+
+    def close(self) -> None:
+        self.io.shutdown()
+        if self.process is None:
+            return
+        with self.process as process:
+            assert process.stdin is not None
+            try:
+                process.stdin.close()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+
+_ACTIVE_SPEECH: ContextVar[_SpeechWorker | None] = ContextVar("active_speech", default=None)
+
+
+@contextmanager
+def speech_session() -> Iterator[_SpeechWorker]:
+    """Reuse one lazily started Windows voice engine within a synthesis job."""
+    worker = _SpeechWorker()
+    token = _ACTIVE_SPEECH.set(worker)
+    try:
+        yield worker
+    finally:
+        _ACTIVE_SPEECH.reset(token)
+        worker.close()
+
+
+def _speech(request: dict, timeout: int = 180) -> Any:
+    worker = _ACTIVE_SPEECH.get()
+    if worker is not None:
+        return worker.request(request, timeout)
+    with speech_session() as worker:
+        return worker.request(request, timeout)
 
 
 def system_voices() -> list[dict]:
@@ -258,21 +318,28 @@ def render_segment(raw: Path, output: Path, window_ms: int) -> dict:
             [
                 _tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y",
                 "-i", str(Path(raw).resolve()), "-vn", "-af", trim,
-                "-ar", str(SAMPLE_RATE), "-ac", "1", "-c:a", "pcm_s24le", str(trimmed),
-            ]
-        )
-        before = probe(trimmed)["duration_ms"]
-        # A small margin compensates for atempo's synthesis window rounding.
-        speed = min(1.25, before / window_ms * 1.01) if before > window_ms else 1.0
-        _run(
-            [
-                _tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y",
-                "-i", str(trimmed), "-af", f"atempo={speed:.8f}",
                 "-ar", str(SAMPLE_RATE), "-ac", "1", "-c:a", "pcm_s24le",
-                "-metadata", f"comment={SYNTHESIS_NOTICE}",
-                str(output.resolve()),
+                "-metadata", f"comment={SYNTHESIS_NOTICE}", str(trimmed),
             ]
         )
+        trimmed_frames, trimmed_ms = _clip_info(trimmed)
+        if trimmed_ms <= 0:
+            raise MediaError("素材时长无效或没有可解码内容。")
+        window_frames = round(window_ms * SAMPLE_RATE / 1000)
+        if trimmed_frames <= window_frames:
+            os.replace(trimmed, output)
+        else:
+            # A small margin compensates for atempo's synthesis window rounding.
+            speed = min(1.25, trimmed_frames / window_frames * 1.01)
+            _run(
+                [
+                    _tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y",
+                    "-i", str(trimmed), "-af", f"atempo={speed:.8f}",
+                    "-ar", str(SAMPLE_RATE), "-ac", "1", "-c:a", "pcm_s24le",
+                    "-metadata", f"comment={SYNTHESIS_NOTICE}",
+                    str(output.resolve()),
+                ]
+            )
     frames, _ = _clip_info(output)
     duration_ms = math.ceil(frames * 1000 / SAMPLE_RATE)
     flags = []
@@ -690,18 +757,19 @@ def create_demo(folder: Path) -> dict:
     with tempfile.TemporaryDirectory(prefix="demo-", dir=folder) as temporary:
         workspace = Path(temporary)
         clips = []
-        for segment in segments:
-            raw = workspace / f"{segment['id']}-raw.wav"
-            clip = workspace / f"{segment['id']}.wav"
-            synthesize_system(segment["text"], english, raw)
-            result = render_segment(raw, clip, segment["end_ms"] - segment["start_ms"])
-            if result["flags"]:
-                raise MediaError("系统英语音色未能适配示例时间轴，请选择常规语速音色。")
-            frames, _ = _clip_info(clip)
-            clips.append({
-                "path": clip, "speaker_id": "narrator", "frames": frames,
-                "start_frame": round(segment["start_ms"] * SAMPLE_RATE / 1000),
-            })
+        with speech_session():
+            for segment in segments:
+                raw = workspace / f"{segment['id']}-raw.wav"
+                clip = workspace / f"{segment['id']}.wav"
+                synthesize_system(segment["text"], english, raw)
+                result = render_segment(raw, clip, segment["end_ms"] - segment["start_ms"])
+                if result["flags"]:
+                    raise MediaError("系统英语音色未能适配示例时间轴，请选择常规语速音色。")
+                frames, _ = _clip_info(clip)
+                clips.append({
+                    "path": clip, "speaker_id": "narrator", "frames": frames,
+                    "start_frame": round(segment["start_ms"] * SAMPLE_RATE / 1000),
+                })
         master, _, _ = _mix(clips, duration_ms, workspace, False)
         labels = [
             ("brand.txt", "YINGYI / STUDIO", 28, "70", "56", "fontcolor=0x8de0d1"),

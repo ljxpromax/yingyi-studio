@@ -295,7 +295,7 @@ def test_local_asr_splits_sentences_at_word_boundaries_and_silent_gaps():
         (1.1, 1.4, " Listen"), (1.4, 1.6, " to"), (1.6, 1.8, " this"),
         (1.8, 2.2, " scene"), (3.2, 3.6, " now"),
     ])
-    rows = list(providers._local_utterances([item]))
+    rows = list(providers._local_utterances(providers._local_spans([item])))
     assert [(s["text"], s["start_ms"], s["end_ms"]) for s in rows] == [
         ("Hello there.", 200, 900), ("Listen to this scene", 1100, 2200), ("now", 3200, 3600),
     ]
@@ -305,7 +305,7 @@ def test_local_asr_splits_sentences_at_word_boundaries_and_silent_gaps():
 def test_local_asr_groups_continuation_across_decoder_segment_boundary():
     first = local_item("Hello. Listen", [(0, .5, " Hello."), (2, 2.5, " Listen")])
     second = local_item("to this scene.", [(2.6, 2.8, " to"), (2.8, 3, " this"), (3, 3.5, " scene.")])
-    rows = list(providers._local_utterances([first, second]))
+    rows = list(providers._local_utterances(providers._local_spans([first, second])))
     assert [(s["text"], s["start_ms"], s["end_ms"]) for s in rows] == [
         ("Hello.", 0, 500), ("Listen to this scene.", 2000, 3500),
     ]
@@ -316,7 +316,7 @@ def test_local_asr_keeps_abbreviation_and_attached_contraction_in_sentence():
         (0, .2, " Dr."), (.2, .5, " Green"), (.5, .7, " can"), (.7, .8, "'t"),
         (.8, 1, " come."), (1.2, 1.5, " Why?"),
     ])
-    assert [row["text"] for row in providers._local_utterances([item])] == [
+    assert [row["text"] for row in providers._local_utterances(providers._local_spans([item]))] == [
         "Dr. Green can't come.", "Why?",
     ]
 
@@ -330,7 +330,7 @@ def test_local_asr_keeps_abbreviation_and_attached_contraction_in_sentence():
 ])
 def test_local_asr_invalid_word_metadata_falls_back_without_losing_text(words):
     item = local_item("Hello again.", words, start=0, end=1)
-    rows = list(providers._local_utterances([item]))
+    rows = list(providers._local_utterances(providers._local_spans([item])))
     assert len(rows) == 1
     assert (rows[0]["text"], rows[0]["start_ms"], rows[0]["end_ms"]) == ("Hello again.", 0, 1000)
     assert not any("非强制对齐" in f for f in rows[0]["flags"])
@@ -343,4 +343,41 @@ def test_local_asr_rejects_unexpected_wave_format(tmp_path, channels, width, rat
         wav.setparams((channels, width, rate, 0, "NONE", "not compressed"))
         wav.writeframes(b"\0" * channels * width * rate)
     with pytest.raises(providers.ProviderError, match="16 kHz"):
-        providers._load_local_wave(target)
+        next(providers._local_wave_chunks(target))
+
+
+def test_local_asr_stitches_overlapping_windows_without_duplicate_words(monkeypatch, tmp_path):
+    monkeypatch.setattr(providers, "_LOCAL_CORE_SECONDS", 2)
+    monkeypatch.setattr(providers, "_LOCAL_OVERLAP_SECONDS", 1)
+    monkeypatch.setattr(providers, "_has_module", lambda _: True)
+    monkeypatch.setattr(providers, "_WHISPER_MODELS", {})
+
+    def extract(_source, target):
+        with wave.open(str(target), "wb") as wav:
+            wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+            wav.writeframes(b"\0\0" * 64000)
+
+    calls = []
+
+    class FakeModel:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def transcribe(self, audio, **_kwargs):
+            calls.append(len(audio))
+            offset = len(calls) - 1
+            words = [(1.7 - offset, 2.01 - offset, " Hello"),
+                     (2.04 - offset, 2.4 - offset, " there.")]
+            return iter([local_item("Hello there.", words)]), None
+
+    monkeypatch.setattr(providers.media, "extract_audio", extract)
+    monkeypatch.setitem(sys.modules, "faster_whisper", types.SimpleNamespace(WhisperModel=FakeModel))
+    completions = []
+    result = providers.transcribe(tmp_path / "source.mp4", tmp_path,
+                                  {"asr_provider": "local"}, lambda done, _: completions.append(done))
+    assert calls == [48000, 48000]
+    assert [(s["start_ms"], s["end_ms"], s["text"]) for s in result["segments"]] == [
+        (1700, 2400, "Hello there."),
+    ]
+    assert completions == sorted(completions)
+    assert not list((tmp_path / "work").iterdir())

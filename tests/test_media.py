@@ -89,6 +89,27 @@ def test_utf8_speech_content_is_data(real_demo, tmp_path):
     assert media.probe(output)["has_audio"]
 
 
+def test_speech_session_reuses_worker_and_recovers_from_request_error(real_demo, tmp_path):
+    _, project = real_demo
+    voice = project["speakers"][0]["voice_id"]
+    slow = tmp_path / "慢速.wav"
+    fast = tmp_path / "快速.wav"
+    text = "同一句台词，用来测试不同的语速。"
+
+    with media.speech_session() as worker:
+        assert worker.process is None
+        media.synthesize_system(text, voice, slow, rate=-4)
+        process = worker.process
+        assert process is not None
+        with pytest.raises(media.MediaError, match="系统音色"):
+            media.synthesize_system(text, "missing-speech-test-voice", tmp_path / "invalid.wav")
+        media.synthesize_system(text, voice, fast, rate=4)
+        assert worker.process is process
+
+    assert process.poll() == 0
+    assert media.probe(fast)["duration_ms"] < media.probe(slow)["duration_ms"]
+
+
 def test_speed_fit_has_cap_and_never_truncates(real_demo, tmp_path):
     folder, project = real_demo
     raw = folder / "clips" / f"{project['segments'][0]['id']}.wav"

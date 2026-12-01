@@ -26,6 +26,7 @@ Always include narrator speaker `{id:"narrator",name:"旁白",color:"#94a3b8",vo
 - POST /api/projects multipart file, target_language, optional name, rights_confirmed="true" -> Project
 - POST /api/projects/demo -> Project (real locally generated sample, clearly marked demo)
 - GET /api/projects/{id} -> Project
+- GET /api/projects/{id}/job -> {status,action,progress,message,error,stage?}
 - PUT /api/projects/{id} JSON {revision, name?,target_language?,segments?,speakers?} -> Project (409 if stale or job running)
 - POST /api/projects/{id}/transcribe JSON {provider?} -> Project (starts job)
 - POST /api/projects/{id}/translate -> Project (starts job)
@@ -36,7 +37,7 @@ Always include narrator speaker `{id:"narrator",name:"旁白",color:"#94a3b8",vo
 - POST /api/projects/{id}/voices/clone multipart speaker_id,name,holder,scope,expires_at,confirmed="true",consent_recording,audio_sample,provider=cloud|cosyvoice -> Project (starts job). Local references and consent remain private; registry is never sent to client.
 - GET /api/projects/{id}/files/{filename} -> validated project file, supports Range
 
-All errors are JSON {detail:string}. Jobs polled via GET project every 1–2s.
+All errors are JSON {detail:string}. While a job runs, poll its status endpoint every 1–2s. Reload the project after the job finishes to get the final content. The job start, workflow checkpoints, and terminal result are persisted in the project.
 Changing translations, times or voice binding invalidates affected audio and outputs on backend.
 Uploading source/references to cloud happens only when user explicitly selects cloud actions in UI; explain data transfer and paid API in settings.
 

@@ -127,17 +127,23 @@ def start_job(project_id: str, action: str, operation) -> dict:
         project = store.read(project_id)
         ensure_idle(project)
         project["job"] = {"status": "running", "action": action, "progress": 0, "message": "正在准备…", "error": None}
-        store.save(project)
+        job = store.begin_job(project)
         snapshot = store.public(project)
     folder = store.project_dir(project_id)
 
     def progress(percent: int, message: str, *, stage: str | None = None):
+        changes = {"progress": max(0, min(int(percent), 99)), "message": message}
+        if stage:
+            changes["stage"] = stage
+        store.update_job(project_id, job, **changes)
+
+    def fail(exc: Exception) -> None:
+        message = safe_job_error(exc, settings)
+        log.warning("%s failed (%s): %s", action, project_id, message)
         with store.lock(project_id):
             current = store.read(project_id)
-            current["job"].update(progress=max(0, min(int(percent), 99)), message=message)
-            if stage:
-                current["job"]["stage"] = stage
-            store.save(current)
+            current["job"].update(status="failed", message="处理未完成", error=message)
+            store.finish_job(current)
 
     def work():
         try:
@@ -150,16 +156,15 @@ def start_job(project_id: str, action: str, operation) -> dict:
                                              else "处理完成"), "error": None}
                 if current["job"].get("stage"):
                     result["job"]["stage"] = current["job"]["stage"]
-                store.save(result)
+                store.finish_job(result)
         except Exception as exc:
-            message = safe_job_error(exc, settings)
-            log.warning("%s failed (%s): %s", action, project_id, message)
-            with store.lock(project_id):
-                current = store.read(project_id)
-                current["job"].update(status="failed", message="处理未完成", error=message)
-                store.save(current)
+            fail(exc)
 
-    POOL.submit(work)
+    try:
+        POOL.submit(work)
+    except RuntimeError as exc:
+        fail(exc)
+        raise HTTPException(503, "后台任务暂时无法启动，请稍后重试") from exc
     return snapshot
 
 
@@ -320,6 +325,11 @@ def project_get(project_id: str):
     return store.public(store.read(project_id))
 
 
+@app.get("/api/projects/{project_id}/job")
+def project_job(project_id: str):
+    return store.job_status(project_id)
+
+
 @app.put("/api/projects/{project_id}")
 def project_update(project_id: str, changes: ProjectUpdate):
     with store.lock(project_id):
@@ -444,30 +454,31 @@ def project_synthesize(project_id: str, options: SynthesizeRequest):
         clips.mkdir(parents=True, exist_ok=True)
         raw_dir = folder / "work"
         raw_dir.mkdir(exist_ok=True)
-        for index, segment in enumerate(segments):
-            progress(5 + int(index / len(segments) * 90), f"正在合成第 {index + 1} / {len(segments)} 句…")
-            speaker = speakers[segment["speaker_id"]]
-            raw = raw_dir / f"{segment['id']}-{uuid4().hex[:8]}.wav"
-            if speaker["voice_provider"] == "system":
-                media.synthesize_system(segment["translation"], speaker["voice_id"], raw)
-            elif speaker["voice_provider"] == "cosyvoice":
-                registered = value["voice_registry"][speaker["voice_id"]]
-                integrations.synthesize_cosyvoice(segment["translation"], folder / registered["reference_file"], raw, settings)
-            else:
-                providers.synthesize_cloud(segment["translation"], speaker, raw, settings)
-            try:
-                result = media.render_segment(raw, clips / f"{segment['id']}.wav",
-                                              segment["end_ms"] - segment["start_ms"])
-            finally:
-                raw.unlink(missing_ok=True)
-            segment["generated_duration_ms"] = result["duration_ms"]
-            segment["clip_file"] = f"clips/{generation}/{segment['id']}.wav"
-            segment["audio_url"] = file_url(project_id, segment["clip_file"])
-            preserved = [f for f in segment.get("flags", [])
-                         if not any(t in f for t in ("超窗", "超时", "时长超", "语速", "超出时间窗"))]
-            segment["flags"] = list(dict.fromkeys(preserved + result.get("flags", [])))
-            # Identification warnings remain visible; user can explicitly mark them reviewed.
-            segment["status"] = "review" if segment["flags"] else "ready"
+        with media.speech_session():
+            for index, segment in enumerate(segments):
+                progress(5 + int(index / len(segments) * 90), f"正在合成第 {index + 1} / {len(segments)} 句…")
+                speaker = speakers[segment["speaker_id"]]
+                raw = raw_dir / f"{segment['id']}-{uuid4().hex[:8]}.wav"
+                if speaker["voice_provider"] == "system":
+                    media.synthesize_system(segment["translation"], speaker["voice_id"], raw)
+                elif speaker["voice_provider"] == "cosyvoice":
+                    registered = value["voice_registry"][speaker["voice_id"]]
+                    integrations.synthesize_cosyvoice(segment["translation"], folder / registered["reference_file"], raw, settings)
+                else:
+                    providers.synthesize_cloud(segment["translation"], speaker, raw, settings)
+                try:
+                    result = media.render_segment(raw, clips / f"{segment['id']}.wav",
+                                                  segment["end_ms"] - segment["start_ms"])
+                finally:
+                    raw.unlink(missing_ok=True)
+                segment["generated_duration_ms"] = result["duration_ms"]
+                segment["clip_file"] = f"clips/{generation}/{segment['id']}.wav"
+                segment["audio_url"] = file_url(project_id, segment["clip_file"])
+                preserved = [f for f in segment.get("flags", [])
+                             if not any(t in f for t in ("超窗", "超时", "时长超", "语速", "超出时间窗"))]
+                segment["flags"] = list(dict.fromkeys(preserved + result.get("flags", [])))
+                # Identification warnings remain visible; user can explicitly mark them reviewed.
+                segment["status"] = "review" if segment["flags"] else "ready"
         value["outputs"] = []
         return value
     return start_job(project_id, "synthesize", work)
@@ -557,38 +568,39 @@ def project_chinese_movie(project_id: str):
         segments = value["segments"]
         overflow = []
         try:
-            for index, segment in enumerate(segments):
-                progress(60 + int(index / len(segments) * 27),
-                         f"正在生成中文配音 {index + 1} / {len(segments)}…", stage="synthesize")
-                raw = raw_dir / f"movie-{uuid4().hex}.wav"
-                clip = clips / f"{segment['id']}.wav"
-                try:
-                    media.synthesize_system(segment["translation"], voice["id"], raw)
-                    window = segment["end_ms"] - segment["start_ms"]
-                    result = media.render_segment(raw, clip, window)
-                    if result["duration_ms"] > window:
-                        # Borrow only a following silent gap, up to ten seconds.
-                        # render_segment caps acceleration at 1.25x and never
-                        # trims speech. Re-render with the larger window to keep
-                        # the normal rate where the available gap allows it.
-                        next_start = (segments[index + 1]["start_ms"] if index + 1 < len(segments)
-                                      else value["media"]["duration_ms"])
-                        original_end = segment.get("source_end_ms", segment["end_ms"])
-                        extended_end = min(next_start, original_end + 10000, value["media"]["duration_ms"])
-                        if extended_end > segment["end_ms"]:
-                            expanded = media.render_segment(raw, clip, extended_end - segment["start_ms"])
-                            segment.setdefault("source_end_ms", segment["end_ms"])
-                            segment["end_ms"] = min(extended_end, segment["start_ms"] + expanded["duration_ms"])
-                            result = expanded
-                            segment["flags"].append("中文朗读已延伸至后方空白，请听审画面同步")
-                    segment["generated_duration_ms"] = result["duration_ms"]
-                    segment["clip_file"] = f"clips/{generation}/{segment['id']}.wav"
-                    segment["audio_url"] = file_url(project_id, segment["clip_file"])
-                    segment["flags"] = list(dict.fromkeys(segment["flags"] + result.get("flags", [])))
-                    if result["duration_ms"] > segment["end_ms"] - segment["start_ms"]:
-                        overflow.append(index + 1)
-                finally:
-                    raw.unlink(missing_ok=True)
+            with media.speech_session():
+                for index, segment in enumerate(segments):
+                    progress(60 + int(index / len(segments) * 27),
+                             f"正在生成中文配音 {index + 1} / {len(segments)}…", stage="synthesize")
+                    raw = raw_dir / f"movie-{uuid4().hex}.wav"
+                    clip = clips / f"{segment['id']}.wav"
+                    try:
+                        media.synthesize_system(segment["translation"], voice["id"], raw)
+                        window = segment["end_ms"] - segment["start_ms"]
+                        result = media.render_segment(raw, clip, window)
+                        if result["duration_ms"] > window:
+                            # Borrow only a following silent gap, up to ten seconds.
+                            # render_segment caps acceleration at 1.25x and never
+                            # trims speech. Re-render with the larger window to keep
+                            # the normal rate where the available gap allows it.
+                            next_start = (segments[index + 1]["start_ms"] if index + 1 < len(segments)
+                                          else value["media"]["duration_ms"])
+                            original_end = segment.get("source_end_ms", segment["end_ms"])
+                            extended_end = min(next_start, original_end + 10000, value["media"]["duration_ms"])
+                            if extended_end > segment["end_ms"]:
+                                expanded = media.render_segment(raw, clip, extended_end - segment["start_ms"])
+                                segment.setdefault("source_end_ms", segment["end_ms"])
+                                segment["end_ms"] = min(extended_end, segment["start_ms"] + expanded["duration_ms"])
+                                result = expanded
+                                segment["flags"].append("中文朗读已延伸至后方空白，请听审画面同步")
+                        segment["generated_duration_ms"] = result["duration_ms"]
+                        segment["clip_file"] = f"clips/{generation}/{segment['id']}.wav"
+                        segment["audio_url"] = file_url(project_id, segment["clip_file"])
+                        segment["flags"] = list(dict.fromkeys(segment["flags"] + result.get("flags", [])))
+                        if result["duration_ms"] > segment["end_ms"] - segment["start_ms"]:
+                            overflow.append(index + 1)
+                    finally:
+                        raw.unlink(missing_ok=True)
         finally:
             checkpoint()
         if overflow:

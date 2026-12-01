@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import threading
 import time
 from pathlib import Path
 from uuid import uuid4
@@ -72,6 +73,76 @@ def test_review_preserves_only_server_clip(api, project):
     segment = response.json()["segments"][0]
     assert segment["clip_file"] == "clips/old/s1.wav"
     assert segment["generated_duration_ms"] == 1000
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_job_progress_is_live_without_rewriting_project(api, project, monkeypatch, failed):
+    job_started = threading.Event()
+    allow_progress = threading.Event()
+    progress_sent = threading.Event()
+    allow_completion = threading.Event()
+    endpoint = f"/api/projects/{project['id']}"
+    path = store.project_dir(project["id"]) / "project.json"
+    late_callback = None
+
+    def translate(segments, _language, _settings, progress):
+        nonlocal late_callback
+        late_callback = progress
+        job_started.set()
+        assert allow_progress.wait(5)
+        progress(67, "live status", stage="translate")
+        progress_sent.set()
+        assert allow_completion.wait(5)
+        if failed:
+            raise ValueError("test failure")
+        return {segment["id"]: "更新译文" for segment in segments}
+
+    monkeypatch.setattr(main.providers, "translate", translate)
+    response = api.post(endpoint + "/translate")
+    assert response.status_code == 200
+    try:
+        assert job_started.wait(5)
+        saved_start = path.read_bytes()
+        allow_progress.set()
+        assert progress_sent.wait(5)
+        status = api.get(endpoint + "/job")
+        assert status.status_code == 200
+        assert status.json() == {
+            "status": "running", "action": "translate", "progress": 67,
+            "message": "live status", "error": None, "stage": "translate",
+        }
+        current = api.get(endpoint).json()
+        assert current["job"] == status.json()
+        assert current["revision"] == response.json()["revision"]
+        assert path.read_bytes() == saved_start
+        assert api.put(endpoint, json={"revision": current["revision"], "name": "blocked"}).status_code == 409
+        assert api.post(endpoint + "/translate").status_code == 409
+    finally:
+        allow_progress.set()
+        allow_completion.set()
+
+    for _ in range(500):
+        status = api.get(endpoint + "/job").json()
+        if status["status"] != "running":
+            break
+        time.sleep(.01)
+    assert status["status"] == ("failed" if failed else "completed")
+    assert status["progress"] == (67 if failed else 100)
+    assert status["stage"] == "translate"
+    assert json.loads(path.read_text(encoding="utf-8"))["job"] == status
+    late_callback(82, "late callback")
+    assert api.get(endpoint + "/job").json() == status
+
+
+def test_interrupted_job_recovers_from_durable_checkpoint(api, project):
+    endpoint = f"/api/projects/{project['id']}"
+    project["job"] = {"status": "running", "action": "chinese-movie", "progress": 59, "stage": "translate"}
+    store.save(project)
+    store.recover_interrupted_jobs()
+    status = api.get(endpoint + "/job").json()
+    assert status["status"] == "failed"
+    assert status["progress"] == 59 and status["stage"] == "translate"
+    assert api.get(endpoint).json()["segments"] == project["segments"]
 
 
 def test_failed_regeneration_preserves_previous_audio(api, project, monkeypatch):
