@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#202723">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23202923'/%3E%3Cpath d='M8 8h16v16H8zM12 8v16M20 8v16M8 13h4m-4 6h4m8-6h4m-4 6h4' fill='none' stroke='%23c8d2b9' stroke-width='1.5'/%3E%3C/svg%3E">
+  <title>影译 Studio · 让故事跨越语言</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳至工作区</a>
+  <aside class="sidebar" aria-label="项目导航">
+    <a class="brand" href="/" aria-label="影译 Studio 首页"><span class="brand-mark">译<span></span></span><span>影译 <b>Studio</b><small>STORIES, IN EVERY LANGUAGE.</small></span></a>
+    <button class="new-project" data-action="import"><span data-icon="plus"></span> 新建配音项目 <kbd>＋</kbd></button>
+    <div class="sidebar-caption"><span>我的项目</span><span id="project-count">0</span></div>
+    <div id="project-list" class="project-list"><p class="sidebar-empty">每一个好故事，<br>都值得被更多人听见。</p></div>
+    <div class="sidebar-bottom">
+      <button class="sidebar-link" data-action="settings"><span data-icon="sliders"></span> 模型与偏好设置<span data-icon="chevron-right"></span></button>
+      <div class="local-badge"><span class="status-dot"></span><div>本地工作空间<small>素材由你掌控</small></div><span data-icon="shield"></span></div>
+      <div class="sidebar-footnote">影译 Studio <span>v0.3 / PREVIEW</span></div>
+    </div>
+  </aside>
+
+  <main class="workspace" id="main">
+    <header class="topbar">
+      <div class="breadcrumbs"><span data-icon="film"></span><span>工作空间</span><span class="breadcrumb-slash">/</span><span id="breadcrumb-name">新故事，从这里开始</span></div>
+      <div class="topbar-right"><span class="save-state" id="save-state"><span class="status-dot"></span> 本地保存</span><button class="icon-button" data-action="settings" aria-label="打开设置"><span data-icon="sliders"></span></button><span class="avatar" aria-label="本地用户">影</span></div>
+    </header>
+    <div class="workspace-content">
+      <section class="project-heading">
+        <div><div class="eyebrow">ENGLISH FILM → CHINESE EDITION</div><h1 id="project-title">英文电影，中文观看。</h1><p id="project-subtitle">导入英文电影，一键生成带中文配音的 MP4。</p></div>
+        <div class="heading-actions"><button class="button button-white" id="save-button" data-action="save" disabled><span data-icon="save"></span> 保存项目</button><button class="button button-white" id="export-button" data-action="export-modal" disabled><span data-icon="download"></span> 更多导出<span data-icon="chevron-down"></span></button></div>
+      </section>
+      <section class="movie-flow" aria-labelledby="movie-flow-title">
+        <div class="movie-flow-copy"><span class="eyebrow">第一阶段 · 英文电影转中文</span><h2 id="movie-flow-title">原电影画面 + 普通中文配音</h2><p id="movie-flow-description">自动识别英文、翻译成简体中文、生成配音并合成 MP4。完成后直接播放或下载。</p><div class="movie-presets"><span>简体中文</span><span>本地系统声音</span><span>MP4 视频</span><span>保留对白时间轴</span></div></div>
+        <div class="movie-flow-actions"><button class="button button-dark" id="chinese-movie-button" data-action="chinese-movie"><span data-icon="film"></span><span id="chinese-movie-button-label">导入英文电影</span><span data-icon="arrow-right"></span></button><span id="movie-flow-hint">导入后即可一键生成</span></div>
+        <p class="movie-limit">当前生成机器翻配初稿，需听审。中文配音替换整条原声，原片音乐和音效暂不保留。人物语气、音色模拟放在第二阶段。</p>
+      </section>
+      <nav class="workflow" aria-label="配音工作流程">
+        <button class="workflow-step active" data-action="transcribe" id="workflow-source" disabled><span class="step-number">01</span><span><b>英文对白识别</b><small>保留原片时间轴</small></span><span class="step-check" data-icon="check"></span></button>
+        <span class="workflow-connector"></span>
+        <button class="workflow-step" data-action="translate" id="workflow-transcribe" disabled><span class="step-number">02</span><span><b>翻译成中文</b><small>逐句翻译对白</small></span><span class="step-check" data-icon="check"></span></button>
+        <span class="workflow-connector"></span>
+        <button class="workflow-step" data-action="synthesize" id="workflow-synthesize" disabled><span class="step-number">03</span><span><b>生成中文配音</b><small>使用普通系统声音</small></span><span class="step-check" data-icon="check"></span></button>
+        <span class="workflow-connector"></span>
+        <button class="workflow-step" data-action="export-modal" id="workflow-export" disabled><span class="step-number">04</span><span><b>合成中文版电影</b><small>播放或下载 MP4</small></span><span class="step-check" data-icon="check"></span></button>
+      </nav>
+
+      <div class="job-panel hidden" id="job-panel" role="status" aria-live="polite">
+        <span class="job-spinner" id="job-spinner"></span><div class="job-copy"><b id="job-label">正在处理</b><span id="job-message"></span></div><span id="job-percent"></span><div class="job-track"><span id="job-progress"></span></div>
+      </div>
+      <div id="connection-error" class="notice hidden" role="alert"></div>
+
+      <section class="panel movie-result hidden" id="movie-result" aria-labelledby="movie-result-title">
+        <div class="movie-result-heading"><div><span class="eyebrow">CHINESE EDITION · MP4</span><h2 id="movie-result-title">中文版电影已生成</h2><p id="movie-result-note">机器翻配初稿 · 待听审。可直接播放，或下载 MP4。</p></div><a class="button button-dark" id="movie-download" download><span data-icon="download"></span> 下载中文版电影</a></div>
+        <div class="movie-result-player"><video id="chinese-video" controls preload="metadata" aria-label="中文版电影播放"></video></div>
+        <div class="movie-result-footer"><span id="movie-file-info"></span><button class="text-button" data-action="edit-dialogue"><span data-icon="captions"></span> 修订台词与配音</button></div>
+      </section>
+
+      <div class="studio-grid">
+        <div class="editing-column">
+          <section class="panel preview-panel" aria-labelledby="preview-title">
+            <div class="panel-header"><div class="section-title"><span class="green-tick"></span><h2 id="preview-title">英文原片</h2><span class="pill" id="video-info">等待导入</span></div><span class="muted tiny" id="preview-language">EN <span class="inline-arrow">→</span> 简体中文</span></div>
+            <div class="video-stage" id="video-stage">
+              <video id="video" controls preload="metadata" class="hidden" aria-label="源视频预览"></video>
+              <div class="empty-stage" id="empty-stage">
+                <div class="film-ornament" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+                <div class="stage-monogram" aria-hidden="true"><span data-icon="film"></span><span class="monogram-spark">✦</span></div>
+                <span class="stage-overline">A NEW STORY STARTS HERE</span>
+                <h2>把英文电影，变成中文版</h2>
+                <p>保留原画面，让对白用中文说出来。</p>
+                <button class="button button-cream" data-action="import"><span data-icon="upload"></span> 导入英文电影</button>
+                <span class="stage-formats">MP4 · MOV · MKV</span>
+              </div>
+            </div>
+            <div class="preview-footer"><span><span class="status-dot"></span><span id="preview-status">支持英文影视对白</span></span><button class="text-button" data-action="demo" id="demo-button"><span data-icon="play"></span> 试试本地示例 <span data-icon="arrow-right"></span></button></div>
+          </section>
+
+          <section class="panel timeline-panel" aria-labelledby="timeline-title">
+            <div class="panel-header"><div class="section-title"><span class="green-tick"></span><h2 id="timeline-title">对白时间轴</h2></div><div class="timeline-heading-right"><span class="tiny muted" id="timeline-clock">00:00.000 / 00:00.000</span><button class="icon-button small" data-action="rewind" aria-label="回到视频开头"><span data-icon="rewind"></span></button></div></div>
+            <div id="timeline" class="timeline"><div class="timeline-empty"><div class="empty-wave" aria-hidden="true"></div><span>导入视频后，台词与角色将在这里相遇</span></div></div>
+          </section>
+
+          <section class="panel script-panel" aria-labelledby="script-title">
+            <div class="panel-header script-header"><div class="section-title"><span class="green-tick"></span><h2 id="script-title">双语台词</h2><span class="count-pill" id="segment-count">0</span></div><div class="script-tools"><button class="text-button" id="import-subtitles-button" data-action="subtitles" disabled><span data-icon="file"></span> 字幕 / JSON</button><button class="text-button" id="add-segment-button" data-action="add-segment" disabled><span data-icon="plus"></span> 添加台词</button></div></div>
+            <div class="script-actionbar"><span class="muted tiny" id="script-hint">按时间校审，逐句打磨表达</span><div><button class="button button-small button-white" id="transcribe-button" data-action="transcribe" disabled><span data-icon="wave"></span> 识别对白</button><button class="button button-small button-white" id="translate-button" data-action="translate" disabled><span data-icon="translate"></span> 翻译台词</button><button class="button button-small button-green" id="synthesize-button" data-action="synthesize" disabled><span data-icon="sparkles"></span> 生成配音</button></div></div>
+            <div class="review-bar hidden" id="review-bar"><span id="review-summary"></span><button class="text-button" data-action="review-all" id="review-all-button"><span data-icon="check"></span> 标记全部已校审</button></div>
+            <div class="script-columns" aria-hidden="true"><span>时间 / 人物</span><span>英文原文 <b>EN</b></span><span id="translation-column-label">中文译文 <b>ZH</b></span><span></span></div>
+            <div id="segments" class="segments"><div class="empty-script"><span class="empty-icon" data-icon="captions"></span><b>每一句对白，都值得认真表达</b><p>识别视频中的英文对白，或导入现有的字幕开始校审。</p></div></div>
+          </section>
+          <section class="panel outputs-panel hidden" id="outputs-panel"><div class="panel-header"><div class="section-title"><span class="green-tick"></span><h2>交付文件</h2></div><span class="tiny muted">配音 · 字幕 · 时间轴 · 质量报告</span></div><div id="outputs" class="outputs"></div></section>
+        </div>
+
+        <aside class="voices-column">
+          <section class="panel voices-panel" aria-labelledby="voices-title">
+            <div class="panel-header"><div class="section-title"><h2 id="voices-title">人物与音色</h2><span class="count-pill" id="speaker-count">0</span></div><button class="icon-button small" data-action="add-speaker" id="add-speaker-button" aria-label="添加人物" disabled><span data-icon="plus"></span></button></div>
+            <div class="voice-intro">当前阶段使用普通中文系统声音。<br>以下设置供逐句修订时调整。</div>
+            <div id="speakers" class="speakers"><div class="empty-voices"><div class="empty-avatar-group"><span data-icon="user"></span><span data-icon="user"></span><span data-icon="user"></span></div><b>等待故事中的人物</b><p>识别后查看说话人，<br>为他们绑定专属音色。</p></div></div>
+            <div class="voice-note"><span data-icon="shield"></span><p>用声音表达，也尊重声音的主人。<br>真人音色需取得授权后使用。</p></div>
+          </section>
+          <section class="tip-card"><span class="eyebrow">下一阶段</span><span class="tip-quote">“</span><h3>先听懂故事，<br>再还原人物。</h3><p>先完成英文电影转中文成片。<br>人物语气与音色模拟随后完善。</p><span class="tip-rule"></span><span class="tip-bottom">CHINESE EDITION FIRST</span></section>
+          <div class="capability-note" id="capability-note"><span data-icon="hard-drive"></span> 正在检查本地运行环境…</div>
+        </aside>
+      </div>
+      <footer class="workspace-footer"><span>让每个好故事，都有回响。</span><span>影译 STUDIO <span class="footer-dot">·</span> 本地工作空间</span></footer>
+    </div>
+  </main>
+
+  <dialog id="import-dialog" aria-labelledby="import-heading">
+    <form id="import-form">
+      <div class="modal-heading"><div><span class="eyebrow">ENGLISH FILM → CHINESE EDITION</span><h2 id="import-heading">导入英文电影</h2></div><button type="button" class="icon-button" data-close aria-label="关闭"><span data-icon="x"></span></button></div>
+      <label class="file-drop" id="video-drop"><span data-icon="upload"></span><strong id="file-label">选择或拖入英文视频</strong><span>MP4、MOV 或 MKV</span><input id="video-file" type="file" name="file" accept=".mp4,.mov,.mkv" required aria-label="选择视频文件"></label>
+      <label class="field">项目名称<input name="name" placeholder="例如：山间来信 · 中文配音" maxlength="120"></label>
+      <label class="field">目标语言<select name="target_language"><option value="zh-CN">简体中文</option></select></label>
+      <label class="checkbox-field"><input type="checkbox" name="rights_confirmed" required><span>我已取得此影视素材的处理与配音使用权限。</span></label>
+      <p class="form-note">视频保存在本机。选择云端识别、翻译或配音时，相应素材将发送至设置中的 API 服务。</p>
+      <label class="checkbox-field"><input type="checkbox" name="generate_chinese" checked><span>导入完成后自动生成中文版电影（本地处理 · 普通系统声音 · MP4）</span></label>
+      <div class="form-error hidden" role="alert"></div><div class="modal-actions"><button type="button" class="button button-white" data-close>取消</button><button type="submit" class="button button-green"><span data-icon="upload"></span> 导入并开始</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="settings-dialog" aria-labelledby="settings-heading">
+    <form id="settings-form">
+      <div class="modal-heading"><div><span class="eyebrow">YOUR WORKSPACE</span><h2 id="settings-heading">模型与偏好设置</h2></div><button type="button" class="icon-button" data-close aria-label="关闭"><span data-icon="x"></span></button></div>
+      <div class="settings-notice"><span data-icon="cloud"></span><p><b>云端服务与费用</b><br>云端识别会上传音频；翻译会发送台词；云端配音会发送译文；音色克隆会上传授权录音和声音样本。服务商可能按用量收费。只有点击相应操作后才会调用。</p></div>
+      <div class="field-grid"><label class="field">对白识别方式<select name="asr_provider"><option value="local">本地 Whisper · 归入旁白</option><option value="whisperx" id="whisperx-option" disabled>WhisperX 多人识别（需独立配置）</option><option value="cloud">云端 API（上传音频）</option></select></label><label class="field">翻译方式<select name="translation_provider"><option value="cloud">云端 API（发送台词）</option><option value="local">本地翻译</option></select></label></div>
+      <p class="form-note" id="whisperx-note">普通本地识别不区分人物，统一归入旁白，可在时间轴导入后手动分配角色。WhisperX 需另行安装并配置模型访问权限。</p>
+      <div class="field-grid"><label class="field">本地 Whisper 模型<select name="whisper_model"><option value="tiny.en">tiny.en · 轻量英文</option><option value="base.en">base.en · 默认英文</option><option value="small.en">small.en · 英文</option><option value="medium.en">medium.en · 英文</option><option value="small">small · 多语言</option><option value="medium">medium · 多语言</option><option value="large-v3">large-v3 · 多语言</option></select></label><label class="field">云端识别模型<input name="transcription_model" placeholder="gpt-4o-transcribe-diarize"></label></div>
+      <label class="field">API 地址<input name="base_url" type="url" placeholder="https://api.openai.com/v1" required></label>
+      <label class="field">API Key <span class="field-detail" id="key-status">尚未配置</span><input name="api_key" type="password" autocomplete="new-password" placeholder="填写密钥以配置云端服务"><small>密钥仅保存在本次服务进程内存中，重启服务后需重新填写。留空保留已有密钥。</small></label>
+      <div class="field-grid"><label class="field">翻译模型<input name="translation_model" required></label><label class="field">语音合成模型<input name="tts_model" required></label></div>
+      <div class="settings-section"><div><span data-icon="hard-drive"></span><b>CosyVoice 开源音色服务</b><span class="service-badge" id="cosyvoice-status">未检测</span></div><p>需先独立启动本机 CosyVoice 服务。登记已授权声音后可本地合成，不调用云端 API。模型及服务请按其官方许可使用。</p></div>
+      <div class="field-grid"><label class="field">CosyVoice 本机地址<input name="cosyvoice_url" type="url" value="http://127.0.0.1:50000" placeholder="http://127.0.0.1:50000"></label><label class="field">服务输出采样率<select name="cosyvoice_sample_rate"><option value="24000">24,000 Hz</option><option value="22050">22,050 Hz</option><option value="16000">16,000 Hz</option><option value="48000">48,000 Hz</option></select></label></div>
+      <p id="settings-capabilities" class="form-note"></p>
+      <div class="form-error hidden" role="alert"></div><div class="modal-actions"><button type="button" class="button button-white" data-close>取消</button><button type="submit" class="button button-green">保存设置</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="subtitles-dialog" aria-labelledby="subtitles-heading">
+    <form id="subtitles-form">
+      <div class="modal-heading"><div><span class="eyebrow">OPEN WORKFLOWS</span><h2 id="subtitles-heading">导入字幕与时间轴</h2></div><button type="button" class="icon-button" data-close aria-label="关闭"><span data-icon="x"></span></button></div>
+      <label class="field">导入内容<select name="mode"><option value="source">英文字幕 · SRT / VTT（替换当前台词）</option><option value="target">目标语言字幕 · SRT / VTT（匹配原文时码）</option><option value="timeline">开源时间轴 · JSON（WhisperX / SoniTranslate / 影译）</option></select></label>
+      <label class="field">字幕或时间轴文件<input name="file" type="file" accept=".srt,.vtt" required></label>
+      <div class="settings-notice compact hidden" id="timeline-import-note">导入 WhisperX、SoniTranslate 或影译 timeline.json，保留源时间窗与说话人。导入会替换当前台词；人物音色需在此项目中重新绑定和核验授权。</div>
+      <p class="form-note" id="subtitle-import-note">导入英文字幕会替换当前台词及其配音。目标语言字幕必须与原文逐条对应，时码一致。请先导出需要保留的内容。</p>
+      <div class="form-error hidden" role="alert"></div><div class="modal-actions"><button type="button" class="button button-white" data-close>取消</button><button type="submit" class="button button-green">导入到项目</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="export-dialog" aria-labelledby="export-heading">
+    <form id="export-form">
+      <div class="modal-heading"><div><span class="eyebrow">READY FOR THE WORLD</span><h2 id="export-heading">导出你的作品</h2></div><button type="button" class="icon-button" data-close aria-label="关闭"><span data-icon="x"></span></button></div>
+      <label class="field">交付格式<select name="format"><option value="mp4">MP4 · 视频与中文配音</option><option value="wav">WAV · 48 kHz / 24 bit 无损音频</option><option value="m4a">M4A / AAC · 48 kHz / 192 kbps</option><option value="mp3">MP3 · 通用压缩音频</option></select></label>
+      <label class="checkbox-field"><input name="stems" type="checkbox" checked><span>同时导出各人物独立音轨</span></label>
+      <div class="export-includes"><span data-icon="package"></span><div><b>每次导出，完整交付</b><p>包含 SRT / VTT 字幕、JSON 时间轴、质量报告及 ZIP 文件包。配音从视频起点开始，空白处保留静音。</p></div></div>
+      <p class="form-note">当前导出为纯配音：原视频中的英文对白、音乐和音效不会混入配音轨。MP4 使用原画面与新配音。</p>
+      <div class="form-error hidden" role="alert"></div><div class="modal-actions"><button type="button" class="button button-white" data-close>取消</button><button type="submit" class="button button-green"><span data-icon="download"></span> 开始导出</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="clone-dialog" aria-labelledby="clone-heading">
+    <form id="clone-form">
+      <div class="modal-heading"><div><span class="eyebrow">AUTHORIZED VOICE</span><h2 id="clone-heading">创建授权人物音色</h2></div><button type="button" class="icon-button" data-close aria-label="关闭"><span data-icon="x"></span></button></div>
+      <input name="speaker_id" type="hidden">
+      <label class="field">音色引擎<select name="provider"><option value="cloud">云端声音克隆 · API 服务</option><option value="cosyvoice">CosyVoice · 本地开源服务</option></select></label>
+      <p class="settings-notice compact" id="clone-provider-note">授权录音和声音样本将上传至云端。服务需支持声音克隆且账户具备相应权限，可能产生费用。</p>
+      <div class="field-grid"><label class="field">音色名称<input name="name" required maxlength="80"></label><label class="field">声音权利人<input name="holder" required placeholder="已授权声音的本人或权利人"></label></div>
+      <label class="field">授权用途与范围<textarea name="scope" rows="2" required placeholder="例如：本影片的中文配音与发行"></textarea></label>
+      <label class="field">授权到期日<input name="expires_at" type="date" required></label>
+      <label class="field">授权录音<input name="consent_recording" type="file" accept="audio/*,.wav,.mp3,.m4a" required><small id="consent-recording-note">上传权利人本人清晰朗读服务商指定同意声明的录音。</small></label>
+      <label class="field">声音样本<input name="audio_sample" type="file" accept="audio/*,.wav,.mp3,.m4a" required><small>使用干净的人声样本；样本与授权录音分别不超过 30 秒、10 MiB。</small></label>
+      <label class="checkbox-field"><input name="confirmed" type="checkbox" required><span>我确认该声音已获合法授权，授权录音与样本真实，且用途在授权范围内。</span></label>
+      <div class="form-error hidden" role="alert"></div><div class="modal-actions"><button type="button" class="button button-white" data-close>取消</button><button type="submit" class="button button-green">上传并创建音色</button></div>
+    </form>
+  </dialog>
+  <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
+  <audio id="audio-preview" preload="none"></audio>
+</body>
+</html>

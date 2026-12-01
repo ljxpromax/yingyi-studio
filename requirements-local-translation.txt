@@ -1,0 +1,8 @@
+# Exact Argos release avoids resolver backtracking to old Python-incompatible builds.
+argostranslate==1.11.0
+sentencepiece>=0.2.2,<0.3
+ctranslate2>=4.8.3,<5
+minisbd==0.9.5
+sacremoses==0.1.1
+stanza==1.10.1
+spacy==3.8.16

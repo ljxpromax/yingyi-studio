@@ -1,0 +1,11 @@
+.venv/
+data/
+__pycache__/
+.pytest_cache/
+*.pyc
+*.log
+.env
+.env.*
+artifacts/
+desktop/packages/
+desktop-app/

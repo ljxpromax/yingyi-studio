@@ -1,0 +1,189 @@
+from __future__ import annotations
+
+import copy
+import json
+import time
+from pathlib import Path
+from uuid import uuid4
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from app import integrations, main, store
+from app.models import SettingsUpdate, narrator
+
+
+@pytest.fixture
+def api(tmp_path, monkeypatch):
+    monkeypatch.setattr(store, "DATA", tmp_path)
+    monkeypatch.setattr(store, "PROJECTS", tmp_path / "projects")
+    monkeypatch.setattr(store, "_api_key", "")
+    monkeypatch.setattr(main, "get_voices", lambda: [])
+    with TestClient(main.app) as client:
+        yield client
+
+
+@pytest.fixture
+def project(api):
+    value = main.create_project(uuid4().hex, "test", "test.mp4", "source.mp4",
+                                {"duration_ms": 10000, "has_audio": True}, "zh-CN")
+    value["segments"] = [{"id": "s1", "start_ms": 500, "end_ms": 4000,
+                          "text": "Hello", "translation": "你好", "speaker_id": "narrator",
+                          "status": "ready", "flags": [], "generated_duration_ms": 1000,
+                          "audio_url": main.file_url(value["id"], "clips/old/s1.wav"),
+                          "clip_file": "clips/old/s1.wav"}]
+    return store.save(value)
+
+
+def test_settings_never_persist_or_return_key(api):
+    response = api.put("/api/settings", json={"api_key": "unit-test-secret"})
+    assert response.status_code == 200
+    assert response.json()["has_api_key"]
+    assert "unit-test-secret" not in response.text
+    assert "unit-test-secret" not in (store.DATA / "settings.json").read_text()
+    assert "api_key" not in api.get("/api/settings").json()
+
+
+def test_reject_foreign_origin_and_remote_cosy(api):
+    assert api.put("/api/settings", json={}, headers={"Origin": "https://foreign.example"}).status_code == 403
+    assert api.put("/api/settings", json={"cosyvoice_url": "http://remote.example:50000"}).status_code == 422
+    assert api.put("/api/settings", json={"base_url": "http://remote.example"}).status_code == 422
+
+
+def test_stale_revision_and_audio_invalidation(api, project):
+    endpoint = f"/api/projects/{project['id']}"
+    old = copy.deepcopy(project["segments"])
+    assert api.put(endpoint, json={"revision": 0, "segments": old}).status_code == 409
+    old[0].update(translation="改变译文", audio_url="/forged.wav", generated_duration_ms=1,
+                  clip_file="../../private/secret.wav", status="ready")
+    response = api.put(endpoint, json={"revision": project["revision"], "segments": old})
+    assert response.status_code == 200
+    segment = response.json()["segments"][0]
+    assert segment["audio_url"] is None and segment["generated_duration_ms"] is None
+    assert "clip_file" not in segment and segment["status"] != "ready"
+
+
+def test_review_preserves_only_server_clip(api, project):
+    rows = copy.deepcopy(project["segments"])
+    rows[0].update(clip_file="../../private.wav", audio_url="/forged.wav", generated_duration_ms=1)
+    response = api.put(f"/api/projects/{project['id']}", json={"revision": project["revision"], "segments": rows})
+    assert response.status_code == 200
+    segment = response.json()["segments"][0]
+    assert segment["clip_file"] == "clips/old/s1.wav"
+    assert segment["generated_duration_ms"] == 1000
+
+
+def test_failed_regeneration_preserves_previous_audio(api, project, monkeypatch):
+    folder = store.project_dir(project["id"])
+    first = project["segments"][0]
+    second = copy.deepcopy(first)
+    second.update(id="s2", start_ms=5000, end_ms=9000, clip_file="clips/old/s2.wav",
+                  audio_url=main.file_url(project["id"], "clips/old/s2.wav"))
+    project["segments"].append(second)
+    for segment in project["segments"]:
+        target = folder / segment["clip_file"]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"old-valid-audio")
+    store.save(project)
+    monkeypatch.setattr(main, "get_voices", lambda: [{"id": "Microsoft Huihui Desktop", "language": "zh-CN"}])
+    calls = []
+    def synth(text, voice, output):
+        calls.append(text)
+        if len(calls) == 2:
+            raise RuntimeError("deliberate second-clip failure")
+        output.write_bytes(b"new-audio")
+    def render(raw, output, window):
+        output.write_bytes(raw.read_bytes())
+        return {"duration_ms": 1000, "flags": []}
+    monkeypatch.setattr(main.media, "synthesize_system", synth)
+    monkeypatch.setattr(main.media, "render_segment", render)
+    endpoint = f"/api/projects/{project['id']}"
+    assert api.post(endpoint + "/synthesize", json={}).status_code == 200
+    for _ in range(500):
+        saved = api.get(endpoint).json()
+        if saved["job"]["status"] != "running":
+            break
+        time.sleep(.01)
+    assert saved["job"]["status"] == "failed"
+    assert [s["clip_file"] for s in saved["segments"]] == ["clips/old/s1.wav", "clips/old/s2.wav"]
+    assert all((folder / s["clip_file"]).read_bytes() == b"old-valid-audio" for s in saved["segments"])
+
+
+def test_private_files_never_served(api, project):
+    private = store.project_dir(project["id"]) / "private"
+    private.mkdir()
+    (private / "reference.wav").write_bytes(b"private")
+    url = f"/api/projects/{project['id']}/files/"
+    assert api.get(url + "private/reference.wav").status_code == 404
+    assert api.get(url + "%2e%2e/project.json").status_code == 404
+
+
+def test_clone_binding_cannot_be_forged_or_moved_to_other_engine(api, project):
+    speaker = narrator()
+    auth = {"confirmed": True, "holder": "actor", "scope": "test", "expires_at": "2099-12-31", "consent_id": "x"}
+    speaker.update(voice_provider="cosyvoice", voice_id="local_ref_unknown", authorization=auth)
+    response = api.put(f"/api/projects/{project['id']}", json={"revision": project["revision"], "speakers": [speaker]})
+    assert response.status_code == 400
+    project["voice_registry"] = {"local_ref_unknown": {**auth, "provider": "custom"}}
+    store.save(project)
+    with pytest.raises(ValueError, match="引擎"):
+        main.validate_authorization(speaker, project)
+
+
+def test_whisperx_import_roundtrip_without_trusting_voices(api, project):
+    payload = {"segments": [
+        {"start": 0.5, "end": 2.5, "text": "Hello", "speaker": "SPEAKER_00"},
+        {"start": 3, "end": 4, "text": "Bye", "speaker": None},
+        {"start": 4, "end": 6.2, "text": "Again", "speaker": "SPEAKER_00"}],
+        "speakers": [{"id": "SPEAKER_00", "name": "角色甲", "voice_provider": "custom", "voice_id": "fake"}]}
+    response = api.post(f"/api/projects/{project['id']}/timeline",
+                        files={"file": ("timeline.json", json.dumps(payload), "application/json")})
+    assert response.status_code == 200
+    result = response.json()
+    assert [s["speaker_id"] for s in result["segments"]] == ["SPEAKER_00", "narrator", "SPEAKER_00"]
+    assert [s["end_ms"] for s in result["segments"]] == [2500, 4000, 6200]
+    assert all(s["voice_provider"] == "system" for s in result["speakers"])
+    assert all(s["audio_url"] is None for s in result["segments"])
+    assert result["outputs"] == []
+
+
+@pytest.mark.parametrize("start,end", [(True, 1), (float("nan"), 1), (-1, 1), (1, 11), (2, 1)])
+def test_import_rejects_corrupt_time(start, end):
+    with pytest.raises(ValueError):
+        integrations.import_timeline(json.dumps({"segments": [{"start": start, "end": end, "text": "x"}]}), 10000)
+
+
+def test_mixed_unknown_word_speakers_fallback_to_narrator():
+    payload = {"segments": [{"start": 1, "end": 2, "text": "A B", "words": [
+        {"word": "A", "speaker": "A"}, {"word": "B", "speaker": "B"}]}]}
+    segments, _ = integrations.import_timeline(json.dumps(payload), 10000)
+    assert segments[0]["speaker_id"] == "narrator"
+    assert any("旁白" in f for f in segments[0]["flags"])
+    payload["segments"][0]["words"][1].pop("speaker")
+    segments, _ = integrations.import_timeline(json.dumps(payload), 10000)
+    assert segments[0]["speaker_id"] == "narrator"
+
+
+def test_own_export_schema_preserves_time_and_translation():
+    payload = {"segments": [{"segment_id": "line_a", "source_start_ms": 12, "source_end_ms": 987,
+                             "source_text": "Hi", "target_text": "你好", "speaker_id": "S1"}]}
+    segments, _ = integrations.import_timeline(json.dumps(payload), 1000)
+    assert segments[0]["start_ms"] == 12 and segments[0]["end_ms"] == 987
+    assert segments[0]["translation"] == "你好"
+
+
+def test_cosyvoice_official_pcm_contract(tmp_path, monkeypatch):
+    import wave
+    reference = tmp_path / "reference.wav"
+    reference.write_bytes(b"reference")
+    output = tmp_path / "output.wav"
+    original = httpx.Client
+    def handle(request):
+        assert request.url.path == "/inference_cross_lingual"
+        assert b'name="tts_text"' in request.content and b'name="prompt_wav"' in request.content
+        return httpx.Response(200, content=b"\x00\x01" * 24000, headers={"content-type": "application/octet-stream"})
+    monkeypatch.setattr(integrations.httpx, "Client", lambda **kwargs: original(transport=httpx.MockTransport(handle), **kwargs))
+    integrations.synthesize_cosyvoice("你好", reference, output, SettingsUpdate().model_dump())
+    with wave.open(str(output)) as audio:
+        assert (audio.getframerate(), audio.getnchannels(), audio.getsampwidth(), audio.getnframes()) == (24000, 1, 2, 24000)
