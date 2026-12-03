@@ -151,11 +151,21 @@ def test_overlap_mix_and_stems_share_origin_and_duration(tmp_path):
 
 
 @pytest.mark.parametrize("format", ["wav", "m4a", "mp3", "mp4"])
-def test_exports_are_complete_and_keep_video_timeline(project_copy, format):
+def test_exports_are_complete_and_keep_video_timeline(project_copy, format, monkeypatch):
     folder, project = project_copy
     source = folder / project["source_file"]
     original_hash = hashlib.sha256(source.read_bytes()).hexdigest()
-    outputs = media.render_exports(project, folder, format, True)
+    probe = media.probe
+    probed = []
+
+    def record_probe(path):
+        probed.append(path)
+        return probe(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(media, "probe", record_probe)
+        outputs = media.render_exports(project, folder, format, True)
+    assert probed == [source.resolve()]
     by_name = {output["name"]: output for output in outputs}
     required = {
         f"dubbing.{format}", "speaker-narrator.wav", "subtitles.srt", "subtitles.vtt",
@@ -169,11 +179,12 @@ def test_exports_are_complete_and_keep_video_timeline(project_copy, format):
     assert timeline["synthesis_notice"] == media.SYNTHESIS_NOTICE
     assert timeline["audio"]["contains_original_dialogue"] is False
     for entry, segment in zip(timeline["segments"], project["segments"]):
-        frames, _ = media._clip_info(folder / entry["audio_file"])
+        frames, exact_ms = media._clip_info(folder / entry["audio_file"])
         assert entry["source_start_ms"] == entry["actual_start_ms"] == segment["start_ms"]
         assert entry["source_end_ms"] == segment["end_ms"]
         assert abs(entry["actual_end_ms"] - entry["actual_start_ms"] - frames / 48) < 1
         assert entry["actual_end_ms"] <= entry["source_end_ms"]
+        assert entry["generated_duration_ms"] == exact_ms
         assert entry["voice_id"] == project["speakers"][0]["voice_id"]
     for filename, text_key in [("subtitles.srt", "translation"), ("subtitles.vtt", "translation"), ("sources.srt", "text")]:
         imported = parse_subtitles((folder / filename).read_text(encoding="utf-8"), 26000)
@@ -190,6 +201,12 @@ def test_exports_are_complete_and_keep_video_timeline(project_copy, format):
         assert required - {"delivery.zip"} <= set(archive.namelist())
         assert all(row["audio_file"] in archive.namelist() for row in timeline["segments"])
         assert json.loads(archive.read("timeline.json")) == timeline
+        primary = f"dubbing.{format}"
+        expected_method = zipfile.ZIP_DEFLATED if format == "wav" else zipfile.ZIP_STORED
+        assert archive.getinfo(primary).compress_type == expected_method
+        assert archive.read(primary) == (folder / primary).read_bytes()
+        assert archive.getinfo("timeline.json").compress_type == zipfile.ZIP_DEFLATED
+        assert archive.getinfo(timeline["segments"][0]["audio_file"]).compress_type == zipfile.ZIP_DEFLATED
     info, _ = read_wav(folder / "speaker-narrator.wav")
     assert info == (48000, 1, 3, 26 * 48000)
     # Decode compressed delivery, checking actual sample duration (including codec delay).
@@ -301,6 +318,17 @@ def test_missing_audio_is_not_exportable_even_when_ready(project_copy):
     (folder / "clips" / f"{project['segments'][0]['id']}.wav").unlink()
     with pytest.raises(media.MediaError):
         media.render_exports(project, folder, "wav")
+
+
+@pytest.mark.parametrize("end,message", [(4, "损坏"), (-15, "读取不完整")])
+def test_truncated_audio_is_not_exportable(project_copy, end, message):
+    folder, project = project_copy
+    clip = folder / "clips" / f"{project['segments'][0]['id']}.wav"
+    clip.write_bytes(clip.read_bytes()[:end])
+    with pytest.raises(media.MediaError, match=message):
+        media.render_exports(project, folder, "wav", False)
+    assert not (folder / "dubbing.wav").exists()
+    assert not (folder / "delivery.zip").exists()
 
 
 def test_generation_clip_survives_failed_retry_and_exports_portably(project_copy):

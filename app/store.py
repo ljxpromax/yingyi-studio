@@ -110,6 +110,8 @@ def finish_job(project: dict) -> None:
 def public(project: dict) -> dict:
     result = copy.deepcopy(project)
     result.pop("voice_registry", None)
+    for segment in result.get("segments", []):
+        segment.pop("movie_clip_stamp", None)
     return result
 
 

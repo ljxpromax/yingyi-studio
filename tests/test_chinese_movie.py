@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import time
+import wave
 from uuid import uuid4
 
 import pytest
@@ -10,6 +11,12 @@ from fastapi.testclient import TestClient
 
 from app import main, store
 from app.models import Segment, narrator
+
+
+def write_clip(path, duration):
+    with wave.open(str(path), "wb") as clip:
+        clip.setparams((1, 3, 48_000, 0, "NONE", "not compressed"))
+        clip.writeframes(b"\x01\x00\x00" * (duration * 48))
 
 
 @pytest.fixture
@@ -45,7 +52,7 @@ def movie(tmp_path, monkeypatch):
             destination.write_bytes(b"speech")
 
         def render(raw, destination, window):
-            destination.write_bytes(raw.read_bytes())
+            write_clip(destination, 800)
             return {"duration_ms": 800, "flags": []}
 
         def export(project, folder, format, stems, *, allow_draft=False):
@@ -103,6 +110,95 @@ def test_retry_keeps_manual_text_and_only_translates_missing_lines(movie):
     assert saved["segments"][0]["text"] == "Human corrected source."
     assert saved["segments"][0]["translation"] == "人工修订的中文。"
     assert ("synthesize", "人工修订的中文。") in calls
+
+
+def test_retry_regenerates_only_edited_clip_and_preserves_other_download(movie):
+    client, value, calls, _ = movie
+    initial = run_movie(client, value)
+    assert initial["job"]["status"] == "completed"
+    edited, untouched = initial["segments"]
+    old_path = edited["clip_file"]
+    old_url = edited["audio_url"]
+    assert "movie_clip_stamp" not in untouched
+    edited.update(translation="只重新朗读修改过的这一句。", movie_clip_stamp="forged")
+    response = client.put(f"/api/projects/{value['id']}", json={
+        "revision": initial["revision"], "segments": initial["segments"],
+    })
+    assert response.status_code == 200, response.text
+    assert client.get(old_url).status_code == 404
+    assert client.get(untouched["audio_url"]).status_code == 200
+
+    calls.clear()
+    saved = run_movie(client, value)
+    assert saved["job"]["status"] == "completed"
+    assert calls == [("synthesize", edited["translation"]), "export"]
+    assert saved["segments"][0]["clip_file"] != old_path
+    assert saved["segments"][1]["clip_file"] == untouched["clip_file"]
+    assert all(s["status"] == "review" for s in saved["segments"])
+
+
+def test_retry_replaces_same_size_corrupted_clip(movie):
+    client, value, calls, _ = movie
+    initial = run_movie(client, value)
+    assert initial["job"]["status"] == "completed"
+    changed, untouched = initial["segments"]
+    clip = store.project_dir(value["id"]) / changed["clip_file"]
+    content = clip.read_bytes()
+    clip.write_bytes(content[:-1] + bytes([content[-1] ^ 1]))
+
+    calls.clear()
+    saved = run_movie(client, value)
+    assert saved["job"]["status"] == "completed"
+    assert calls == [("synthesize", changed["translation"]), "export"]
+    assert saved["segments"][0]["clip_file"] != changed["clip_file"]
+    assert saved["segments"][1]["clip_file"] == untouched["clip_file"]
+
+
+def test_retry_replaces_clips_when_stock_voice_changes(movie, monkeypatch):
+    client, value, calls, _ = movie
+    initial = run_movie(client, value)
+    assert initial["job"]["status"] == "completed"
+    monkeypatch.setattr(main, "get_voices", lambda: [{"id": "new-stock", "language": "zh-CN"}])
+
+    def synthesize(text, voice, destination):
+        calls.append(("voice", voice))
+        destination.write_bytes(b"speech")
+
+    monkeypatch.setattr(main.media, "synthesize_system", synthesize)
+    calls.clear()
+    saved = run_movie(client, value)
+    assert saved["job"]["status"] == "completed"
+    assert calls == [("voice", "new-stock"), ("voice", "new-stock"), "export"]
+    assert all(new["clip_file"] != old["clip_file"] for new, old in zip(saved["segments"], initial["segments"]))
+
+
+def test_retry_checks_borrowed_gap_when_next_cue_moves(movie, monkeypatch):
+    client, value, calls, _ = movie
+
+    def render(raw, destination, window):
+        duration = 1300 if window == 1300 else 1500
+        write_clip(destination, duration)
+        return {"duration_ms": duration, "flags": ["配音超出时间窗"] if duration > window else []}
+
+    monkeypatch.setattr(main.media, "render_segment", render)
+    initial = run_movie(client, value)
+    assert initial["job"]["status"] == "completed"
+    first, second = initial["segments"]
+    assert first["source_end_ms"] == 1500 and first["end_ms"] == 2000
+    second["start_ms"] = 1800
+    response = client.put(f"/api/projects/{value['id']}", json={
+        "revision": initial["revision"], "segments": initial["segments"],
+    })
+    assert response.status_code == 200, response.text
+
+    calls.clear()
+    saved = run_movie(client, value)
+    assert saved["job"]["status"] == "completed"
+    assert [entry for entry in calls if isinstance(entry, tuple) and entry[0] == "synthesize"] == [
+        ("synthesize", first["translation"]), ("synthesize", second["translation"]),
+    ]
+    assert saved["segments"][0]["clip_file"] != first["clip_file"]
+    assert saved["segments"][0]["source_end_ms"] == 1500 and saved["segments"][0]["end_ms"] == 1800
 
 
 def test_gap_extension_retains_source_time_and_does_not_cross_next_line(movie, monkeypatch):
@@ -172,6 +268,9 @@ def test_synthesis_failure_retains_translation_and_finished_clips(movie, monkeyp
     assert saved["segments"][0]["audio_url"]
     assert not saved["segments"][1]["audio_url"]
     assert saved["outputs"] == []
+    resumed = run_movie(client, value)
+    assert resumed["job"]["status"] == "completed" and count == 3
+    assert resumed["segments"][0]["clip_file"] == saved["segments"][0]["clip_file"]
 
 
 def test_unsupported_language_does_not_reinterpret_existing_translation(movie):

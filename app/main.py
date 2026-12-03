@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import mimetypes
 import re
@@ -8,6 +9,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import date
+from hashlib import file_digest, sha256
 from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -31,6 +33,9 @@ STATIC = Path(__file__).parent / "static"
 STATIC.mkdir(exist_ok=True)
 POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="yingyi")
 MAX_VIDEO_BYTES = 2 * 1024**3
+# Increment when the one-click SAPI or clip rendering rules change.
+_MOVIE_CLIP_RENDER_VERSION = 1
+_MOVIE_GAP_NOTICE = "中文朗读已延伸至后方空白，请听审画面同步"
 LANGUAGES = {"zh-CN": "简体中文", "zh-TW": "繁體中文", "en-US": "English", "ja-JP": "日本語",
              "ko-KR": "한국어", "es-ES": "Español", "fr-FR": "Français", "de-DE": "Deutsch"}
 VOICE_CACHE: list[dict] | None = None
@@ -110,6 +115,7 @@ def invalidate(project: dict, ids: set[str] | None = None) -> None:
             segment["audio_url"] = None
             segment["generated_duration_ms"] = None
             segment.pop("clip_file", None)
+            segment.pop("movie_clip_stamp", None)
             segment["status"] = "draft" if not segment.get("flags") else "review"
     project["outputs"] = []
 
@@ -372,6 +378,8 @@ def project_update(project_id: str, changes: ProjectUpdate):
             segment["generated_duration_ms"] = old.get("generated_duration_ms")
             if old.get("clip_file"):
                 segment["clip_file"] = old["clip_file"]
+                if "movie_clip_stamp" in old:
+                    segment["movie_clip_stamp"] = old["movie_clip_stamp"]
             # The original ASR time remains a server-owned reference when an
             # automatic dubbing window has been extended into a silent gap.
             if (old.get("source_end_ms") is not None and
@@ -474,6 +482,7 @@ def project_synthesize(project_id: str, options: SynthesizeRequest):
                 segment["generated_duration_ms"] = result["duration_ms"]
                 segment["clip_file"] = f"clips/{generation}/{segment['id']}.wav"
                 segment["audio_url"] = file_url(project_id, segment["clip_file"])
+                segment.pop("movie_clip_stamp", None)
                 preserved = [f for f in segment.get("flags", [])
                              if not any(t in f for t in ("超窗", "超时", "时长超", "语速", "超出时间窗"))]
                 segment["flags"] = list(dict.fromkeys(preserved + result.get("flags", [])))
@@ -482,6 +491,38 @@ def project_synthesize(project_id: str, options: SynthesizeRequest):
         value["outputs"] = []
         return value
     return start_job(project_id, "synthesize", work)
+
+
+def _movie_clip_stamp(segment: dict, voice_id: str, clip: Path) -> str:
+    fields = [
+        _MOVIE_CLIP_RENDER_VERSION, voice_id, segment["speaker_id"], segment["translation"],
+        segment["start_ms"], segment.get("source_end_ms"), segment["end_ms"],
+        segment["generated_duration_ms"], segment["clip_file"],
+    ]
+    stamp = sha256(json.dumps(fields, ensure_ascii=False).encode("utf-8"))
+    with clip.open("rb") as audio:
+        return file_digest(audio, lambda: stamp).hexdigest()
+
+
+def _reusable_movie_clip(folder: Path, segment: dict, voice_id: str, gap_end: int) -> bool:
+    stamp = segment.get("movie_clip_stamp")
+    if not stamp or not segment.get("clip_file") or not segment.get("audio_url") or not segment["translation"].strip():
+        return False
+    end = segment["end_ms"]
+    original_end = segment.get("source_end_ms", end)
+    if not segment["start_ms"] < original_end <= end or (end > original_end and end > gap_end):
+        return False
+    try:
+        clip = media._segment_clip_path(folder, segment)
+        frames, _ = media._clip_info(clip)
+        duration = (frames * 1000 + media.SAMPLE_RATE - 1) // media.SAMPLE_RATE
+        return (
+            0 < duration <= end - segment["start_ms"]
+            and duration == segment.get("generated_duration_ms")
+            and _movie_clip_stamp(segment, voice_id, clip) == stamp
+        )
+    except (OSError, ValueError, media.MediaError):
+        return False
 
 
 @app.post("/api/projects/{project_id}/chinese-movie")
@@ -534,9 +575,23 @@ def project_chinese_movie(project_id: str):
             speaker.update(voice_provider="system", voice_id=voice["id"], authorization=None)
         value.update(movie_mode="chinese_draft", machine_draft=True, review_status="pending",
                      movie_note="普通中文系统配音机器初稿，待听审；原片音乐与音效未保留。人物语气音色模拟将在后续阶段提供。")
-        invalidate(value)
-        value["segments"].sort(key=lambda s: (s["start_ms"], s["end_ms"]))
+        segments = value["segments"]
+        segments.sort(key=lambda s: (s["start_ms"], s["end_ms"]))
         validate_project(value)
+        source_duration = value["media"]["duration_ms"]
+        pending_clips = []
+        for index, segment in enumerate(segments):
+            next_start = segments[index + 1]["start_ms"] if index + 1 < len(segments) else source_duration
+            original_end = segment.get("source_end_ms", segment["end_ms"])
+            gap_end = min(next_start, original_end + 10000, source_duration)
+            if not _reusable_movie_clip(folder, segment, voice["id"], gap_end):
+                # A previous extension belongs to its old audio and following gap.
+                segment.pop("source_end_ms", None)
+                if segment["start_ms"] < original_end < segment["end_ms"]:
+                    segment["end_ms"] = original_end
+                pending_clips.append((index, gap_end))
+        pending_ids = {segments[index]["id"] for index, _ in pending_clips}
+        invalidate(value, pending_ids)
         checkpoint()
 
         progress(35, "正在将英文对白翻译为中文；保留已编辑的译文…", stage="translate")
@@ -554,51 +609,52 @@ def project_chinese_movie(project_id: str):
         validate_project(value)
         for segment in value["segments"]:
             segment["status"] = "review"
-            retained = [flag for flag in segment.get("flags", [])
-                        if not any(text in flag for text in ("超窗", "超时", "时长超", "语速", "超出时间窗"))]
+            retained = segment.get("flags", [])
+            if segment["id"] in pending_ids:
+                retained = [flag for flag in retained if flag != _MOVIE_GAP_NOTICE
+                            and not any(text in flag for text in ("超窗", "超时", "时长超", "语速", "超出时间窗"))]
             segment["flags"] = list(dict.fromkeys(retained + ["机器中文配音初稿，待听审"]))
         checkpoint()
 
         progress(60, "正在使用普通中文系统声音生成配音…", stage="synthesize")
         generation = uuid4().hex
         clips = folder / "clips" / generation
-        clips.mkdir(parents=True, exist_ok=True)
         raw_dir = folder / "work"
-        raw_dir.mkdir(exist_ok=True)
-        segments = value["segments"]
+        if pending_clips:
+            clips.mkdir(parents=True, exist_ok=True)
+            raw_dir.mkdir(exist_ok=True)
         overflow = []
         try:
             with media.speech_session():
-                for index, segment in enumerate(segments):
-                    progress(60 + int(index / len(segments) * 27),
-                             f"正在生成中文配音 {index + 1} / {len(segments)}…", stage="synthesize")
+                for count, (index, gap_end) in enumerate(pending_clips):
+                    segment = segments[index]
+                    progress(60 + int(count / len(pending_clips) * 27),
+                             f"正在生成中文配音 {count + 1} / {len(pending_clips)}…", stage="synthesize")
                     raw = raw_dir / f"movie-{uuid4().hex}.wav"
                     clip = clips / f"{segment['id']}.wav"
                     try:
                         media.synthesize_system(segment["translation"], voice["id"], raw)
                         window = segment["end_ms"] - segment["start_ms"]
                         result = media.render_segment(raw, clip, window)
-                        if result["duration_ms"] > window:
+                        if result["duration_ms"] > window and gap_end > segment["end_ms"]:
                             # Borrow only a following silent gap, up to ten seconds.
                             # render_segment caps acceleration at 1.25x and never
                             # trims speech. Re-render with the larger window to keep
                             # the normal rate where the available gap allows it.
-                            next_start = (segments[index + 1]["start_ms"] if index + 1 < len(segments)
-                                          else value["media"]["duration_ms"])
-                            original_end = segment.get("source_end_ms", segment["end_ms"])
-                            extended_end = min(next_start, original_end + 10000, value["media"]["duration_ms"])
+                            result = media.render_segment(raw, clip, gap_end - segment["start_ms"])
+                            extended_end = min(gap_end, segment["start_ms"] + result["duration_ms"])
                             if extended_end > segment["end_ms"]:
-                                expanded = media.render_segment(raw, clip, extended_end - segment["start_ms"])
-                                segment.setdefault("source_end_ms", segment["end_ms"])
-                                segment["end_ms"] = min(extended_end, segment["start_ms"] + expanded["duration_ms"])
-                                result = expanded
-                                segment["flags"].append("中文朗读已延伸至后方空白，请听审画面同步")
+                                segment["source_end_ms"] = segment["end_ms"]
+                                segment["end_ms"] = extended_end
+                                segment["flags"].append(_MOVIE_GAP_NOTICE)
                         segment["generated_duration_ms"] = result["duration_ms"]
                         segment["clip_file"] = f"clips/{generation}/{segment['id']}.wav"
                         segment["audio_url"] = file_url(project_id, segment["clip_file"])
                         segment["flags"] = list(dict.fromkeys(segment["flags"] + result.get("flags", [])))
                         if result["duration_ms"] > segment["end_ms"] - segment["start_ms"]:
                             overflow.append(index + 1)
+                        else:
+                            segment["movie_clip_stamp"] = _movie_clip_stamp(segment, voice["id"], clip)
                     finally:
                         raw.unlink(missing_ok=True)
         finally:

@@ -353,8 +353,14 @@ def _clip_info(path: Path) -> tuple[int, int]:
         with wave.open(str(path), "rb") as reader:
             if (reader.getframerate(), reader.getnchannels(), reader.getsampwidth()) != (48_000, 1, 3):
                 raise MediaError("片段音频格式失效，请重新生成配音。")
-            return reader.getnframes(), round(reader.getnframes() * 1000 / SAMPLE_RATE)
-    except (OSError, wave.Error) as exc:
+            frames = reader.getnframes()
+            if frames:
+                # Verify the declared PCM data reaches the last complete sample.
+                reader.setpos(frames - 1)
+                if len(reader.readframes(1)) != reader.getsampwidth():
+                    raise MediaError("片段音频读取不完整，请重新生成。")
+            return frames, round(frames * 1000 / SAMPLE_RATE)
+    except (EOFError, OSError, wave.Error) as exc:
         raise MediaError("片段音频缺失或损坏，请重新生成配音。") from exc
 
 
@@ -426,9 +432,9 @@ def _mix(
                 end = min(block_end, entry["start_frame"] + entry["frames"])
                 if end > start:
                     data = entry["reader"].readframes(end - start)
-                    values = _decode24(data)
-                    if len(values) != end - start:
+                    if len(data) != (end - start) * 3:
                         raise MediaError("片段音频读取不完整，请重新生成。")
+                    values = _decode24(data)
                     offset = start - block_start
                     role_audio[entry["speaker_id"]][offset : offset + len(values)] += values
                 if entry["start_frame"] + entry["frames"] <= block_end:
@@ -553,8 +559,9 @@ def render_exports(
             raise MediaError(f"片段 {segment_id} 音频缺失，请重新生成配音。")
         clip_paths[segment_id] = path
         # Verify the actual clip, not client-supplied durations or status alone.
-        actual = probe(path)["duration_ms"]
         frames, exact_ms = _clip_info(path)
+        if exact_ms <= 0:
+            raise MediaError(f"片段 {segment_id} 的配音时长无效，请重新生成。")
         if frames > round((end - start) * SAMPLE_RATE / 1000):
             raise MediaError(f"片段 {segment_id} 配音超出时间窗，请精简译文或调整时间窗后重新生成。")
         start_frame = round(start * SAMPLE_RATE / 1000)
@@ -571,7 +578,7 @@ def render_exports(
             "source_start_ms": start, "source_end_ms": source_end,
             "dubbing_window_end_ms": end,
             "actual_start_ms": start, "actual_end_ms": start + exact_ms,
-            "generated_duration_ms": actual, "confidence": segment.get("confidence"),
+            "generated_duration_ms": exact_ms, "confidence": segment.get("confidence"),
             "overlap": bool(segment.get("overlap", False) or segment_id in overlap_ids),
             "review_status": segment["status"], "flags": segment.get("flags", []),
             "audio_file": f"clips/{segment_id}.wav",
@@ -717,7 +724,9 @@ def render_exports(
         archive = workspace / "delivery.zip"
         with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=2) as bundle:
             for path, _ in files:
-                bundle.write(path, path.name)
+                # Video and compressed audio already use codecs designed to reduce size.
+                stored = path == output and format != "wav"
+                bundle.write(path, path.name, compress_type=zipfile.ZIP_STORED if stored else None)
             for segment in segments:
                 path = clip_paths[segment["id"]]
                 bundle.write(path, f"clips/{segment['id']}.wav")
