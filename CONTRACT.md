@@ -22,10 +22,10 @@ Always include narrator speaker `{id:"narrator",name:"旁白",color:"#94a3b8",vo
 - GET /api/health -> {ok, ffmpeg, ffprobe, system_voices:[{id,name,language}], local_asr, local_translation}
 - GET /api/settings -> {base_url, translation_model, transcription_model, tts_model, asr_provider, translation_provider, whisper_model, has_api_key, cosyvoice_url, cosyvoice_sample_rate}. Defaults OpenAI /v1, gpt-4o-mini, gpt-4o-transcribe-diarize, gpt-4o-mini-tts, local, local, base.en, http://127.0.0.1:50000, 24000. Optional asr_provider whisperx requires its separate dependencies and HF_TOKEN.
 - PUT /api/settings accepts above plus optional api_key. Key held in process memory only; never returned.
-- GET /api/projects -> array of project summaries (same shape, may omit segments)
+- GET /api/projects -> array of full public projects in descending updated order. Add `?summary=true` for compact entries with identity, timestamps, revision, language, duration, cue count, and job status.
 - POST /api/projects multipart file, target_language, optional name, rights_confirmed="true" -> Project
 - POST /api/projects/demo -> Project (real locally generated sample, clearly marked demo)
-- GET /api/projects/{id} -> Project
+- GET /api/projects/{id} -> Project. Add `?summary=true` for the same compact entry used in the project list.
 - GET /api/projects/{id}/job -> {status,action,progress,message,error,stage?}
 - PUT /api/projects/{id} JSON {revision, name?,target_language?,segments?,speakers?} -> Project (409 if stale or job running)
 - PATCH /api/projects/{id}/segments JSON {revision,segments} -> {revision,updated_at,segments}. Updates only the supplied existing cues and returns their saved state. Uses the same revision and job checks as PUT.

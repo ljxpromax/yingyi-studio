@@ -22,7 +22,7 @@ log = logging.getLogger("yingyi.desktop")
 def has_running_jobs() -> bool:
     from . import store
 
-    return any(project.get("job", {}).get("status") == "running" for project in store.listing())
+    return store.has_running_jobs()
 
 
 def attach_lifecycle(

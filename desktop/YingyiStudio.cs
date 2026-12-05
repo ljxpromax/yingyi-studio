@@ -144,10 +144,11 @@ internal sealed class Backend : IDisposable
             // A known project proves which workspace an already-running service uses.
             string projects = Path.Combine(Program.Root, "data", "projects");
             if (!Directory.Exists(projects)) return false;
-            string sample = Directory.GetFiles(projects, "project.json", SearchOption.AllDirectories).FirstOrDefault();
+            string sample = Directory.EnumerateDirectories(projects)
+                .Select(folder => Path.Combine(folder, "project.json")).FirstOrDefault(File.Exists);
             if (sample == null) return false;
             Dictionary<string, object> local = Program.Json.Deserialize<Dictionary<string, object>>(File.ReadAllText(sample, Encoding.UTF8));
-            Dictionary<string, object> remote = await Get("/api/projects/" + Uri.EscapeDataString(Convert.ToString(local["id"])));
+            Dictionary<string, object> remote = await Get("/api/projects/" + Uri.EscapeDataString(Convert.ToString(local["id"])) + "?summary=true");
             return Convert.ToString(local["id"]) == Convert.ToString(remote["id"]) && Convert.ToString(local["created_at"]) == Convert.ToString(remote["created_at"]);
         }
         catch (Exception) { return false; }
@@ -208,7 +209,7 @@ internal sealed class Backend : IDisposable
             Dictionary<string, object> state = await Get("/api/desktop/status");
             return Convert.ToBoolean(state["busy"]);
         }
-        string response = await client.GetStringAsync(Url + "/api/projects");
+        string response = await client.GetStringAsync(Url + "/api/projects?summary=true");
         object[] projects = Program.Json.Deserialize<object[]>(response);
         foreach (Dictionary<string, object> project in projects)
         {

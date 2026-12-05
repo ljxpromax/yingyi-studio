@@ -158,6 +158,7 @@ async function saveProject() {
   if (running()) throw new Error("任务正在运行，请等待处理完成后保存编辑。");
   const project = state.project, version = state.editVersion;
   const full = Boolean(editor.fullEditVersion);
+  const summary = projectSummary(project);
   const url = `/api/projects/${encodeURIComponent(project.id)}`;
   const request = full
     ? api(url, { method: "PUT", body: { revision: project.revision, name: project.name, target_language: project.target_language,
@@ -195,7 +196,8 @@ async function saveProject() {
         if (full) renderSpeakers();
       }
     }
-    if (full) updateSummary(state.project);
+    const savedSummary = full ? result : { ...summary, revision: result.revision, updated_at: result.updated_at };
+    if (updateSummary(savedSummary)) renderProjectList();
     renderControls();
     return state.project;
   }).finally(() => { state.savePromise = null; });
@@ -206,10 +208,22 @@ async function flushEdits() {
   for (let tries = 0; (state.dirty || state.savePromise) && tries < 8; tries++) await saveProject();
   if (state.dirty) throw new Error("请完成当前编辑后再开始处理。");
 }
+function projectSummary(project) {
+  const { id, name, created_at, updated_at, revision, target_language, media, job } = project;
+  return { id, name, created_at, updated_at, revision, target_language, media: { duration_ms: media?.duration_ms },
+    job, segment_count: project.segment_count ?? project.segments?.length ?? 0 };
+}
 function updateSummary(project) {
-  const index = state.projects.findIndex(p => p.id === project.id);
-  if (index >= 0) state.projects[index] = project; else state.projects.unshift(project);
-  renderProjectList();
+  const latest = projectSummary(project);
+  const index = state.projects.findIndex(entry => entry.id === latest.id);
+  const previous = state.projects[index];
+  if (previous) state.projects[index] = latest;
+  else state.projects.push(latest);
+  if (!previous || previous.updated_at !== latest.updated_at) {
+    state.projects.sort((left, right) => String(right.updated_at).localeCompare(String(left.updated_at)));
+  }
+  return !previous || state.projects[index] !== latest || previous.name !== latest.name
+    || previous.target_language !== latest.target_language || previous.media?.duration_ms !== latest.media.duration_ms;
 }
 function renderProjectList() {
   $("#project-count").textContent = state.projects.length;
@@ -289,6 +303,7 @@ function renderJob() {
 }
 function renderProject() {
   const p = state.project;
+  if (p) updateSummary(p);
   renderProjectList();
   if (!p) { renderControls(); return; }
   $("#breadcrumb-name").textContent = p.name;
@@ -544,6 +559,7 @@ function startPolling() {
       if (job.status === "running") {
         const previous = state.project.job;
         state.project.job = job;
+        updateSummary(state.project);
         renderJob();
         if (previous?.action !== job.action || previous?.stage !== job.stage) renderControls();
         state.polling = setTimeout(poll, 1500);
@@ -560,7 +576,7 @@ function startPolling() {
         renderControls();
         state.polling = setTimeout(poll, 1500);
       } else {
-        if (canReplace) { renderProject(); updateSummary(project); }
+        if (canReplace) renderProject();
         else { renderJob(); renderControls(); }
         if (project.job?.status === "failed") toast(project.job.error || project.job.message || "任务未完成，请检查设置后重试。", true);
         else if (project.job?.action === "chinese-movie") {
@@ -611,7 +627,6 @@ async function changeBackground(method, body) {
     const project = await api(path, { method, body });
     if (state.project?.id !== id) return;
     state.project = normalizeProject(project);
-    updateSummary(project);
     renderProject();
   });
 }
@@ -726,7 +741,7 @@ async function handleAction(action, id) {
         toast("正在本机制作示例视频与英文语音，请稍候…");
         const project = await api("/api/projects/demo", { method: "POST" });
         openProjectEditor(project);
-        updateSummary(project); renderProject(); startPolling();
+        renderProject(); startPolling();
         toast(project.job?.status === "running" ? "示例正在本机生成，完成后自动载入。中英台词预先编写。" : "本地示例已载入，中英台词预先编写。可直接生成系统音色配音。");
       }); break;
     case "transcribe":
@@ -903,7 +918,7 @@ $("#import-form").addEventListener("submit", event => {
     body.set("rights_confirmed", "true");
     const project = await api("/api/projects", { method: "POST", body });
     stopPolling(); openProjectEditor(project);
-    updateSummary(project); renderProject(); $("#import-dialog").close(); form.reset(); updateImportMode(); $("#file-label").textContent = "选择或拖入英文视频";
+    renderProject(); $("#import-dialog").close(); form.reset(); updateImportMode(); $("#file-label").textContent = "选择或拖入英文视频";
     setSaveState("已保存至本地");
     if (generateChinese) {
       toast("英文电影已导入，正在开始自动生成中文版。");
@@ -954,7 +969,7 @@ $("#subtitles-form").addEventListener("submit", event => {
     if (timeline) body.delete("mode");
     const project = await api(`/api/projects/${encodeURIComponent(state.project.id)}/${timeline ? "timeline" : "subtitles"}`, { method: "POST", body });
     openProjectEditor(project);
-    renderProject(); updateSummary(project); $("#subtitles-dialog").close(); form.reset(); updateSubtitleMode(); toast(timeline ? "时间轴已导入，请核对角色并绑定音色。" : "字幕已导入");
+    renderProject(); $("#subtitles-dialog").close(); form.reset(); updateSubtitleMode(); toast(timeline ? "时间轴已导入，请核对角色并绑定音色。" : "字幕已导入");
   });
 });
 $("#export-form").addEventListener("submit", event => {
@@ -1002,7 +1017,7 @@ document.addEventListener("keydown", event => {
 async function initialize() {
   hydrateIcons();
   updateImportMode();
-  const results = await Promise.allSettled([api("/api/health"), api("/api/settings"), api("/api/projects")]);
+  const results = await Promise.allSettled([api("/api/health"), api("/api/settings"), api("/api/projects?summary=true")]);
   if (results[0].status === "fulfilled") {
     state.health = results[0].value;
     const h = state.health;
@@ -1013,7 +1028,7 @@ async function initialize() {
   } else $("#capability-note").innerHTML = `${icon("hard-drive")}<span>本地服务暂不可用</span>`;
   if (results[1].status === "fulfilled") state.settings = results[1].value;
   if (results[2].status === "fulfilled") {
-    state.projects = Array.isArray(results[2].value) ? results[2].value : [];
+    state.projects = Array.isArray(results[2].value) ? results[2].value.map(projectSummary) : [];
     renderProjectList();
   }
   const error = results.find(r => r.status === "rejected");

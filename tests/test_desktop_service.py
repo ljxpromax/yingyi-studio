@@ -79,10 +79,15 @@ def test_shutdown_acknowledges_and_stops_only_the_owned_server():
 def test_busy_checker_reads_job_status_not_previous_completion(monkeypatch):
     from app import store
 
-    monkeypatch.setattr(store, "listing", lambda: [{"job": {"status": "completed"}},
-                                                  {"job": {"status": "failed"}}])
+    monkeypatch.setattr(store, "_iter_summaries", lambda: iter([{"job": {"status": "completed"}},
+                                                               {"job": {"status": "failed"}}]))
     assert not has_running_jobs()
-    monkeypatch.setattr(store, "listing", lambda: [{"job": {"status": "running"}}])
+
+    def first_running():
+        yield {"job": {"status": "running"}}
+        pytest.fail("Desktop status should stop after the first running project.")
+
+    monkeypatch.setattr(store, "_iter_summaries", first_running)
     assert has_running_jobs()
 
 

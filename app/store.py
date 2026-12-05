@@ -6,6 +6,7 @@ import json
 import os
 import re
 import threading
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -19,6 +20,9 @@ _locks_guard = threading.Lock()
 _running_jobs: dict[str, dict] = {}
 _settings_lock = threading.RLock()
 _api_key = os.environ.get("OPENAI_API_KEY", "")
+_SUMMARY_FILE = ".project-summary.json"
+_SUMMARY_VERSION = 1
+_JOB_SUMMARY_FIELDS = ("status", "action", "progress", "message", "error", "stage")
 
 DEFAULT_SETTINGS = {
     "base_url": "https://api.openai.com/v1",
@@ -49,11 +53,75 @@ def lock(project_id: str) -> threading.RLock:
         return _locks.setdefault(project_id, threading.RLock())
 
 
-def atomic_json(path: Path, value: dict) -> None:
+def atomic_json(path: Path, value: dict) -> os.stat_result:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
-    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(temporary, path)
+    try:
+        temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+        written = temporary.stat()
+        os.replace(temporary, path)
+        return written
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _project_stamp(info: os.stat_result) -> list[int]:
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def _summary(project_id: str, project: dict, segment_count: int) -> dict:
+    if (not isinstance(project, dict) or project.get("id") != project_id or not isinstance(project.get("updated_at"), str)
+            or type(segment_count) is not int or segment_count < 0):
+        raise ValueError("无效的项目摘要。")
+    job = project.get("job") or {}
+    media = project.get("media") or {}
+    if not isinstance(job, dict) or not isinstance(media, dict):
+        raise ValueError("无效的项目摘要。")
+    return {
+        "id": project_id,
+        "name": project.get("name", ""),
+        "created_at": project.get("created_at", ""),
+        "updated_at": project["updated_at"],
+        "revision": project.get("revision", 0),
+        "target_language": project.get("target_language", "zh-CN"),
+        "media": {"duration_ms": media.get("duration_ms", 0)},
+        "segment_count": segment_count,
+        "job": {key: job[key] for key in _JOB_SUMMARY_FIELDS if key in job},
+    }
+
+
+def _write_summary(path: Path, project: dict, stamp: list[int]) -> None:
+    try:
+        atomic_json(path.with_name(_SUMMARY_FILE), {"version": _SUMMARY_VERSION, "stamp": stamp, "project": project})
+    except OSError:
+        pass  # The summary can always be rebuilt from the authoritative project.
+
+
+def read_summary(project_id: str) -> dict:
+    with lock(project_id):
+        path = project_dir(project_id) / "project.json"
+        try:
+            stamp = _project_stamp(path.stat())
+        except FileNotFoundError as exc:
+            raise KeyError("项目不存在") from exc
+        try:
+            with path.with_name(_SUMMARY_FILE).open("rb") as file:
+                cached = json.loads(file.read(16_384))
+            if cached["version"] != _SUMMARY_VERSION or cached["stamp"] != stamp:
+                raise ValueError("项目摘要已失效。")
+            saved = cached["project"]
+            result = _summary(project_id, saved, saved["segment_count"])
+        except (KeyError, OSError, TypeError, ValueError):
+            project = json.loads(path.read_text(encoding="utf-8"))
+            result = _summary(project_id, project, len(project.get("segments", [])))
+            if _project_stamp(path.stat()) == stamp:
+                _write_summary(path, result, stamp)
+        if job := _running_jobs.get(project_id):
+            result["job"] = {key: job[key] for key in _JOB_SUMMARY_FIELDS if key in job}
+        return result
 
 
 def read(project_id: str) -> dict:
@@ -71,7 +139,17 @@ def save(project: dict) -> dict:
     with lock(project["id"]):
         project["updated_at"] = now()
         project["revision"] = project.get("revision", 0) + 1
-        atomic_json(project_dir(project["id"]) / "project.json", project)
+        path = project_dir(project["id"]) / "project.json"
+        written = atomic_json(path, project)
+        try:
+            before = _project_stamp(written)
+            after = _project_stamp(path.stat())
+            # A rename can change ctime. The other fields bind the committed
+            # file to this save even if another process wrote the project.
+            if before[:-1] == after[:-1]:
+                _write_summary(path, _summary(project["id"], project, len(project.get("segments", []))), after)
+        except (OSError, TypeError, ValueError):
+            pass
         return project
 
 
@@ -127,6 +205,22 @@ def listing() -> list[dict]:
     return sorted(projects, key=lambda p: p["updated_at"], reverse=True)
 
 
+def _iter_summaries() -> Iterator[dict]:
+    for path in PROJECTS.glob("*/project.json"):
+        try:
+            yield read_summary(path.parent.name)
+        except (KeyError, OSError, TypeError, ValueError):
+            continue
+
+
+def summaries() -> list[dict]:
+    return sorted(_iter_summaries(), key=lambda project: project["updated_at"], reverse=True)
+
+
+def has_running_jobs() -> bool:
+    return any(project["job"].get("status") == "running" for project in _iter_summaries())
+
+
 def get_settings(include_key: bool = False) -> dict:
     with _settings_lock:
         settings = DEFAULT_SETTINGS.copy()
@@ -154,7 +248,7 @@ def update_settings(value: dict) -> dict:
 
 
 def recover_interrupted_jobs() -> None:
-    for project in listing():
+    for project in _iter_summaries():
         if project.get("job", {}).get("status") == "running":
             project_id = project["id"]
             with lock(project_id):

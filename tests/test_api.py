@@ -46,6 +46,77 @@ def test_settings_never_persist_or_return_key(api):
     assert "api_key" not in api.get("/api/settings").json()
 
 
+def test_project_summaries_keep_full_api_and_index_legacy_project(api, project, monkeypatch):
+    legacy = {**project, "id": uuid4().hex, "name": "Legacy project",
+              "updated_at": "2026-01-01T00:00:00+00:00", "voice_registry": {"private": "omit"},
+              "job": {"status": "completed", "legacy_detail": "preserve on raw job route"}}
+    folder = store.project_dir(legacy["id"])
+    store.atomic_json(folder / "project.json", legacy)
+    cache = folder / store._SUMMARY_FILE
+    assert not cache.exists()
+
+    full = api.get("/api/projects").json()
+    assert full[1]["segments"] == legacy["segments"]
+    assert "voice_registry" not in full[1]
+    detail = f"/api/projects/{legacy['id']}"
+    assert api.get(detail).json()["segments"] == legacy["segments"]
+    assert api.get(detail + "/job").json() == legacy["job"]
+    summaries = api.get("/api/projects?summary=true").json()
+    assert [entry["id"] for entry in summaries] == [project["id"], legacy["id"]]
+    assert summaries[1] == api.get(detail + "?summary=true").json()
+    assert summaries[1]["media"] == {"duration_ms": 10000}
+    assert summaries[1]["segment_count"] == 1
+    assert summaries[1]["revision"] == legacy["revision"]
+    assert summaries[1]["job"] == {"status": "completed"}
+    assert not {"segments", "speakers", "outputs", "voice_registry"} & summaries[1].keys()
+    assert cache.exists()
+
+    read_text = Path.read_text
+
+    def guard_full_read(path, *args, **kwargs):
+        assert path.name != "project.json"
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", guard_full_read)
+    assert api.get("/api/projects?summary=true").json() == summaries
+    assert api.get(detail + "?summary=true").json() == summaries[1]
+    assert not store.has_running_jobs()
+    store.recover_interrupted_jobs()
+
+
+def test_summary_ignores_stale_partial_cache_and_repairs_authoritative_revision(api, project, monkeypatch):
+    project_path = store.project_dir(project["id"]) / "project.json"
+    cache = project_path.with_name(store._SUMMARY_FILE)
+    old_cache = cache.read_bytes()
+    project["name"] = "Renamed after interrupted summary write"
+    atomic_json = store.atomic_json
+
+    def fail_summary_only(path, value):
+        if path.name == store._SUMMARY_FILE:
+            raise OSError("interrupted summary publication")
+        return atomic_json(path, value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "atomic_json", fail_summary_only)
+        store.save(project)
+        assert cache.read_bytes() == old_cache
+        saved_file = project_path.read_bytes()
+        summary = api.get(f"/api/projects/{project['id']}?summary=true").json()
+        assert summary["name"] == project["name"] and summary["revision"] == project["revision"]
+        assert project_path.read_bytes() == saved_file
+
+    cache.write_text('{"version":', encoding="utf-8")
+    assert api.get("/api/projects?summary=true").json() == [summary]
+    assert json.loads(cache.read_text(encoding="utf-8"))["project"] == summary
+    assert project_path.read_bytes() == saved_file
+    project_path.write_text('{"id":', encoding="utf-8")
+    assert api.get("/api/projects?summary=true").json() == []
+    assert api.get(f"/api/projects/{project['id']}?summary=true").status_code == 400
+    project_path.unlink()
+    assert api.get("/api/projects?summary=true").json() == []
+    assert api.get(f"/api/projects/{project['id']}?summary=true").status_code == 404
+
+
 def test_reject_foreign_origin_and_remote_cosy(api):
     assert api.put("/api/settings", json={}, headers={"Origin": "https://foreign.example"}).status_code == 403
     assert api.put("/api/settings", json={"cosyvoice_url": "http://remote.example:50000"}).status_code == 422
@@ -166,6 +237,9 @@ def test_job_progress_is_live_without_rewriting_project(api, project, monkeypatc
         }
         current = api.get(endpoint).json()
         assert current["job"] == status.json()
+        summary = api.get(endpoint + "?summary=true").json()
+        assert summary["job"] == status.json() and summary["revision"] == current["revision"]
+        assert store.has_running_jobs()
         assert current["revision"] == response.json()["revision"]
         assert path.read_bytes() == saved_start
         assert api.put(endpoint, json={"revision": current["revision"], "name": "blocked"}).status_code == 409
@@ -184,6 +258,8 @@ def test_job_progress_is_live_without_rewriting_project(api, project, monkeypatc
     assert status["progress"] == (67 if failed else 100)
     assert status["stage"] == "translate"
     assert json.loads(path.read_text(encoding="utf-8"))["job"] == status
+    assert api.get(endpoint + "?summary=true").json()["job"] == status
+    assert not store.has_running_jobs()
     late_callback(82, "late callback")
     assert api.get(endpoint + "/job").json() == status
 
@@ -191,7 +267,8 @@ def test_job_progress_is_live_without_rewriting_project(api, project, monkeypatc
 def test_interrupted_job_recovers_from_durable_checkpoint(api, project):
     endpoint = f"/api/projects/{project['id']}"
     project["job"] = {"status": "running", "action": "chinese-movie", "progress": 59, "stage": "translate"}
-    store.save(project)
+    # An older version can commit the authoritative file without touching the summary.
+    store.atomic_json(store.project_dir(project["id"]) / "project.json", project)
     store.recover_interrupted_jobs()
     status = api.get(endpoint + "/job").json()
     assert status["status"] == "failed"

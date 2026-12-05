@@ -239,8 +239,8 @@ def settings_put(value: SettingsUpdate):
 
 
 @app.get("/api/projects")
-def projects_list():
-    return store.listing()
+def projects_list(summary: bool = False):
+    return store.summaries() if summary else store.listing()
 
 
 async def save_upload(upload: UploadFile, destination: Path, limit: int) -> None:
@@ -333,7 +333,9 @@ def project_demo():
 
 
 @app.get("/api/projects/{project_id}")
-def project_get(project_id: str):
+def project_get(project_id: str, summary: bool = False):
+    if summary:
+        return store.read_summary(project_id)
     return store.public(store.read(project_id))
 
 
