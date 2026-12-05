@@ -25,6 +25,11 @@ import numpy as np
 
 SAMPLE_RATE = 48_000
 SYNTHESIS_NOTICE = "AI-generated dubbing / 人工智能合成配音"
+BACKGROUND_AUDIO_SUFFIXES = {".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus"}
+_BACKGROUND_INPUT_OPTIONS = (
+    "-protocol_whitelist", "file",
+    "-format_whitelist", "wav,mp3,mov,mp4,m4a,3gp,3g2,mj2,aac,flac,ogg",
+)
 _MAX_PCM = 8_388_607
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -61,12 +66,12 @@ def _run(args: list[str], *, timeout: int = 900) -> str:
     return result.stdout.decode("utf-8-sig", errors="replace").strip()
 
 
-def _probe_details(path: Path) -> dict:
+def _probe_details(path: Path, *, input_options: tuple[str, ...] = ()) -> dict:
     return json.loads(
         _run(
             [
                 _tool("ffprobe"), "-v", "error", "-show_streams", "-show_format",
-                "-of", "json", str(Path(path).resolve()),
+                "-of", "json", *input_options, str(Path(path).resolve()),
             ],
             timeout=60,
         )
@@ -116,6 +121,33 @@ def probe(path: Path) -> dict:
         "fps": round(fps, 6),
         "has_audio": any(s.get("codec_type") == "audio" for s in streams),
     }
+
+
+def background_audio_path(folder: Path, filename: str) -> Path:
+    directory = folder.resolve() / "background"
+    if (not re.fullmatch(r"[a-f0-9]{32}\.[a-z0-9]+", filename)
+            or Path(filename).suffix not in BACKGROUND_AUDIO_SUFFIXES):
+        raise MediaError("背景音轨的本地路径无效，请重新导入。")
+    resolved = (directory / filename).resolve()
+    if resolved != directory / filename:
+        raise MediaError("背景音轨的本地路径无效，请重新导入。")
+    return resolved
+
+
+def probe_background_audio(path: Path) -> int:
+    details = _probe_details(path, input_options=_BACKGROUND_INPUT_OPTIONS)
+    streams = details.get("streams", [])
+    audio = next((stream for stream in streams if stream.get("codec_type") == "audio"), None)
+    if audio is None or any(stream.get("codec_type") == "video" and
+                           not stream.get("disposition", {}).get("attached_pic") for stream in streams):
+        raise MediaError("请选择独立音频文件作为背景轨。")
+    try:
+        duration = _stream_duration(audio, details.get("format", {}))
+        if not math.isfinite(duration) or not 0.001 <= duration <= 6 * 60 * 60:
+            raise ValueError("Invalid background track duration")
+    except (ValueError, TypeError):
+        raise MediaError("背景音轨时长无效，须大于零且不超过 6 小时。") from None
+    return round(duration * 1000)
 
 
 class _SpeechWorker:
@@ -405,7 +437,7 @@ def _encode24(samples: np.ndarray) -> bytes:
 
 
 def _mix(
-    clips: list[dict], duration_ms: int, output_dir: Path, stems: bool,
+    clips: list[dict], duration_ms: int, output_dir: Path, stems: bool, *, background: dict | None = None,
 ) -> tuple[Path, dict[str, Path], float]:
     """Stream one-second blocks. Only active clips are open at any point."""
     frame_count = round(duration_ms * SAMPLE_RATE / 1000)
@@ -415,6 +447,8 @@ def _mix(
         raw_paths.update({f"role:{role}": output_dir / f"stem-{role}.f32" for role in roles})
     writers = {key: path.open("wb") for key, path in raw_paths.items()}
     pending = sorted(clips, key=lambda c: c["start_frame"])
+    if background:
+        pending.insert(0, background)
     active: list[dict] = []
     cursor, peak = 0, 0.0
     try:
@@ -426,6 +460,7 @@ def _mix(
                 active.append(entry)
                 cursor += 1
             role_audio = {role: np.zeros(block_end - block_start, np.float32) for role in roles}
+            master = np.zeros(block_end - block_start, np.float32)
             remaining = []
             for entry in active:
                 start = max(block_start, entry["start_frame"])
@@ -436,13 +471,15 @@ def _mix(
                         raise MediaError("片段音频读取不完整，请重新生成。")
                     values = _decode24(data)
                     offset = start - block_start
-                    role_audio[entry["speaker_id"]][offset : offset + len(values)] += values
+                    if "background_gain" in entry:
+                        master[offset : offset + len(values)] += values * entry["background_gain"]
+                    else:
+                        role_audio[entry["speaker_id"]][offset : offset + len(values)] += values
                 if entry["start_frame"] + entry["frames"] <= block_end:
                     entry["reader"].close()
                 else:
                     remaining.append(entry)
             active = remaining
-            master = np.zeros(block_end - block_start, np.float32)
             for role, samples in role_audio.items():
                 master += samples
                 if stems:
@@ -507,6 +544,26 @@ def _tagged_wav(source: Path, output: Path) -> None:
         "-i", str(source), "-map_metadata", "-1", "-c:a", "pcm_s24le",
         "-metadata", f"comment={SYNTHESIS_NOTICE}", str(output),
     ], timeout=3600)
+
+
+def _prepare_background(folder: Path, track: dict, duration_ms: int, workspace: Path) -> dict:
+    source = background_audio_path(folder, track["filename"])
+    if not source.is_file():
+        raise MediaError("背景音轨文件缺失，请重新导入或移除背景音轨。")
+    gain_db = track["gain_db"]
+    if not isinstance(gain_db, int) or not -30 <= gain_db <= 0:
+        raise MediaError("背景音轨音量必须在 -30 到 0 dB 之间。")
+    normalized = workspace / "background.wav"
+    _run([
+        _tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-xerror", "-y",
+        *_BACKGROUND_INPUT_OPTIONS, "-i", str(source),
+        "-map", "0:a:0", "-t", f"{duration_ms / 1000:.3f}", "-ar", str(SAMPLE_RATE),
+        "-ac", "1", "-c:a", "pcm_s24le", str(normalized),
+    ], timeout=max(3600, duration_ms // 500))
+    frames, _ = _clip_info(normalized)
+    if not frames:
+        raise MediaError("背景音轨没有可混合的音频。")
+    return {"path": normalized, "frames": frames, "start_frame": 0, "background_gain": 10 ** (gain_db / 20)}
 
 
 def render_exports(
@@ -587,7 +644,9 @@ def render_exports(
         workspace = Path(temporary)
         assembly = workspace / "assembly"
         assembly.mkdir()
-        master, role_paths, gain = _mix(clips, duration_ms, assembly, stems)
+        background_track = project.get("background_audio")
+        background = _prepare_background(folder, background_track, duration_ms, workspace) if background_track else None
+        master, role_paths, gain = _mix(clips, duration_ms, assembly, stems, background=background)
         files: list[tuple[Path, str]] = []
         srt = "\n\n".join(
             f"{index}\n{_stamp(s['start_ms'])} --> {_stamp(s['end_ms'])}\n{_subtitle_text(s['translation'])}"
@@ -673,6 +732,11 @@ def render_exports(
             ],
             "segments": timeline,
         }
+        if background:
+            metadata["audio"]["background_track"] = {
+                "source": "user_supplied", "gain_db": background_track["gain_db"], "start_ms": 0,
+                "mixed_frames": min(background["frames"], round(duration_ms * SAMPLE_RATE / 1000)),
+            }
         report = {
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "synthesis_notice": SYNTHESIS_NOTICE, "project_id": project.get("id"),
@@ -684,7 +748,8 @@ def render_exports(
                            "all_clips_within_source": True, "actual_clip_files_verified": True},
             "audio": metadata["audio"],
             "subtitles": metadata["subtitles"],
-            "source_audio": "仅导出目标语言纯配音；原片音乐与音效未混入。",
+            "source_audio": ("混入了用户提供的无对白背景音轨；应用未提取原片音轨。"
+                             if background else "仅导出目标语言纯配音；原片音乐与音效未混入。"),
             "flags": [{"segment_id": entry["segment_id"], "flags": entry["flags"]}
                       for entry in timeline if entry["flags"]],
             "format_notes": (

@@ -236,6 +236,32 @@ def test_exports_are_complete_and_keep_video_timeline(project_copy, format, monk
         ]
 
 
+def test_independent_background_mixes_at_zero_without_entering_role_stems(project_copy):
+    folder, project = project_copy
+    filename = "1" * 32 + ".wav"
+    background = media.background_audio_path(folder, filename)
+    background.parent.mkdir()
+    background_frames = 28_800
+    with wave.open(str(background), "wb") as writer:
+        writer.setparams((1, 3, 48_000, 0, "NONE", "not compressed"))
+        writer.writeframes(media._encode24(np.full(background_frames, 0.25, np.float32)))
+    assert media.probe_background_audio(background) == 600
+    project["background_audio"] = {"filename": filename, "gain_db": -6}
+
+    media.render_exports(project, folder, "wav", True)
+    master_info, master = read_wav(folder / "dubbing.wav")
+    stem_info, stem = read_wav(folder / "speaker-narrator.wav")
+    assert master_info == stem_info == (48_000, 1, 3, 26 * 48_000)
+    assert np.allclose(master[:background_frames], 0.25 * 10 ** (-6 / 20), atol=1e-6)
+    assert not np.any(stem[:background_frames])
+    assert np.array_equal(master[background_frames:], stem[background_frames:])
+    report = json.loads((folder / "quality-report.json").read_text(encoding="utf-8"))
+    assert report["audio"]["background_track"] == {
+        "source": "user_supplied", "gain_db": -6, "start_ms": 0, "mixed_frames": background_frames,
+    }
+    assert not report["audio"]["contains_original_dialogue"]
+
+
 def test_machine_draft_preserves_review_and_source_timing(project_copy):
     folder, project = project_copy
     for segment in project["segments"]:

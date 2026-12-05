@@ -5,12 +5,14 @@ import logging
 import mimetypes
 import re
 import shutil
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import date
 from hashlib import file_digest, sha256
 from pathlib import Path
+from time import monotonic
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -23,7 +25,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import integrations, media, providers, store
 from .models import (
-    Authorization, ExportRequest, ProjectUpdate, Segment, SettingsUpdate,
+    Authorization, ExportRequest, ProjectUpdate, Segment, SegmentEdits, SettingsUpdate,
     Speaker, SynthesizeRequest, TranscribeRequest, narrator,
 )
 from .subtitles import parse_subtitles
@@ -35,6 +37,8 @@ POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="yingyi")
 MAX_VIDEO_BYTES = 2 * 1024**3
 # Increment when the one-click SAPI or clip rendering rules change.
 _MOVIE_CLIP_RENDER_VERSION = 1
+_MOVIE_CHECKPOINT_CLIPS = 16
+_MOVIE_CHECKPOINT_SECONDS = 10
 _MOVIE_GAP_NOTICE = "中文朗读已延伸至后方空白，请听审画面同步"
 LANGUAGES = {"zh-CN": "简体中文", "zh-TW": "繁體中文", "en-US": "English", "ja-JP": "日本語",
              "ko-KR": "한국어", "es-ES": "Español", "fr-FR": "Français", "de-DE": "Deutsch"}
@@ -163,6 +167,8 @@ def start_job(project_id: str, action: str, operation) -> dict:
                 if current["job"].get("stage"):
                     result["job"]["stage"] = current["job"]["stage"]
                 store.finish_job(result)
+                if action == "transcribe":
+                    providers.clear_local_asr_checkpoints(folder)
         except Exception as exc:
             fail(exc)
 
@@ -336,13 +342,42 @@ def project_job(project_id: str):
     return store.job_status(project_id)
 
 
+def project_for_edit(project_id: str, revision: int) -> dict:
+    """Read and check the project while the caller holds the project lock."""
+    value = store.read(project_id)
+    ensure_idle(value)
+    if revision != value["revision"]:
+        raise HTTPException(409, "项目已有更新，请重新载入后再保存，避免覆盖其他修改")
+    return value
+
+
+def restore_segment_state(segment: dict, previous: dict, *, voice_changed: bool = False) -> bool:
+    timing_changed = any(segment.get(key) != previous.get(key) for key in ("start_ms", "end_ms"))
+    invalid = voice_changed or timing_changed or any(
+        segment.get(key) != previous.get(key) for key in ("text", "translation", "speaker_id")
+    )
+    if invalid:
+        # Never keep stale duration warnings after replacing a line.
+        segment["flags"] = [flag for flag in segment.get("flags", [])
+                            if not any(text in flag for text in ("超窗", "超时", "时长超", "语速", "超出时间窗"))]
+    # Generated audio and the original ASR time are managed by the server.
+    segment["audio_url"] = previous.get("audio_url")
+    segment["generated_duration_ms"] = previous.get("generated_duration_ms")
+    if previous.get("clip_file"):
+        segment["clip_file"] = previous["clip_file"]
+        if "movie_clip_stamp" in previous:
+            segment["movie_clip_stamp"] = previous["movie_clip_stamp"]
+    if timing_changed:
+        segment.pop("source_end_ms", None)
+    elif previous.get("source_end_ms") is not None:
+        segment["source_end_ms"] = previous["source_end_ms"]
+    return invalid
+
+
 @app.put("/api/projects/{project_id}")
 def project_update(project_id: str, changes: ProjectUpdate):
     with store.lock(project_id):
-        value = store.read(project_id)
-        ensure_idle(value)
-        if changes.revision != value["revision"]:
-            raise HTTPException(409, "项目已有更新，请重新载入后再保存，避免覆盖其他修改")
+        value = project_for_edit(project_id, changes.revision)
         previous_segments = {s["id"]: s for s in value["segments"]}
         previous_speakers = {s["id"]: s for s in value["speakers"]}
         old_language = value["target_language"]
@@ -366,25 +401,8 @@ def project_update(project_id: str, changes: ProjectUpdate):
         invalid = set()
         for segment in value["segments"]:
             old = previous_segments.get(segment["id"], {})
-            changed = any(segment.get(k) != old.get(k) for k in
-                          ("text", "translation", "start_ms", "end_ms", "speaker_id"))
-            if changed or segment["speaker_id"] in changed_voices:
+            if restore_segment_state(segment, old, voice_changed=segment["speaker_id"] in changed_voices):
                 invalid.add(segment["id"])
-                # Never keep stale duration warnings after replacing a line.
-                segment["flags"] = [x for x in segment.get("flags", [])
-                                    if not any(t in x for t in ("超窗", "超时", "时长超", "语速", "超出时间窗"))]
-            # The browser cannot manufacture a generated audio reference.
-            segment["audio_url"] = old.get("audio_url")
-            segment["generated_duration_ms"] = old.get("generated_duration_ms")
-            if old.get("clip_file"):
-                segment["clip_file"] = old["clip_file"]
-                if "movie_clip_stamp" in old:
-                    segment["movie_clip_stamp"] = old["movie_clip_stamp"]
-            # The original ASR time remains a server-owned reference when an
-            # automatic dubbing window has been extended into a silent gap.
-            if (old.get("source_end_ms") is not None and
-                    all(segment.get(k) == old.get(k) for k in ("start_ms", "end_ms"))):
-                segment["source_end_ms"] = old["source_end_ms"]
         if old_language != value["target_language"]:
             for segment in value["segments"]:
                 segment["translation"] = ""
@@ -396,6 +414,38 @@ def project_update(project_id: str, changes: ProjectUpdate):
         value["segments"].sort(key=lambda s: (s["start_ms"], s["end_ms"]))
         validate_project(value)
         return store.public(store.save(value))
+
+
+@app.patch("/api/projects/{project_id}/segments")
+def project_edit_segments(project_id: str, changes: SegmentEdits):
+    with store.lock(project_id):
+        value = project_for_edit(project_id, changes.revision)
+        positions = {segment["id"]: index for index, segment in enumerate(value["segments"])}
+        speaker_ids = {speaker["id"] for speaker in value["speakers"]}
+        for speaker in value["speakers"]:
+            validate_authorization(speaker, value)
+        updated = {}
+        invalid = set()
+        for edit in changes.segments:
+            if edit.id in updated or edit.id not in positions:
+                raise ValueError("台词编号重复或不存在，请重新载入项目")
+            if edit.end_ms > value["media"]["duration_ms"] + 40:
+                raise ValueError("台词结束时间超出视频长度")
+            if edit.speaker_id not in speaker_ids:
+                raise ValueError("台词引用了不存在的角色，请先重新分配该角色的台词")
+            position = positions[edit.id]
+            previous = value["segments"][position]
+            segment = {**previous, **edit.model_dump()}
+            if restore_segment_state(segment, previous):
+                invalid.add(edit.id)
+            value["segments"][position] = updated[edit.id] = segment
+        value["outputs"] = []
+        if invalid:
+            invalidate(value, invalid)
+        value["segments"].sort(key=lambda segment: (segment["start_ms"], segment["end_ms"]))
+        store.save(value)
+        return store.public({"revision": value["revision"], "updated_at": value["updated_at"],
+                             "segments": list(updated.values())})
 
 
 @app.post("/api/projects/{project_id}/transcribe")
@@ -542,7 +592,8 @@ def project_chinese_movie(project_id: str):
         voices = [v for v in get_voices() if v.get("language", "").lower().startswith("zh")]
         if not voices:
             raise ValueError("未找到中文系统声音，请在 Windows 中安装中文语音后重试")
-        voice = next((v for v in voices if v.get("language", "").lower() == "zh-cn"), voices[0])
+        default_voice_id = next((v for v in voices if v.get("language", "").lower() == "zh-cn"), voices[0])["id"]
+        installed_voice_ids = {voice["id"] for voice in voices}
 
         def checkpoint():
             # Save each finished phase (and partially synthesized clips) so a
@@ -560,7 +611,8 @@ def project_chinese_movie(project_id: str):
             )
 
         progress(1, "正在准备英文电影识别…", stage="transcribe")
-        if not value["segments"]:
+        recognized_here = not value["segments"]
+        if recognized_here:
             result = providers.transcribe(folder / value["source_file"], folder, settings,
                                           phase("transcribe", 1, 34))
             value["segments"] = [Segment.model_validate(s).model_dump() for s in result["segments"]]
@@ -569,12 +621,17 @@ def project_chinese_movie(project_id: str):
             raise ValueError("没有识别到英文对白，请检查电影原声或在高级编辑中导入英文字幕")
         if not any(s["id"] == "narrator" for s in value["speakers"]):
             value["speakers"].insert(0, narrator())
+        voice_by_speaker = {}
         for speaker in value["speakers"]:
-            # Keep role identifiers if they came from a reviewed timeline, but
-            # use a stock Chinese voice consistently for every role in phase 1.
-            speaker.update(voice_provider="system", voice_id=voice["id"], authorization=None)
+            voice_id = speaker.get("voice_id")
+            if speaker.get("voice_provider") != "system" or voice_id not in installed_voice_ids:
+                voice_id = default_voice_id
+            voice_by_speaker[speaker["id"]] = voice_id
+            speaker.update(voice_provider="system", voice_id=voice_id, authorization=None)
+        source_sound_note = ("已混入用户提供的背景音轨。" if value.get("background_audio")
+                             else "无独立背景音轨时仅输出中文配音。")
         value.update(movie_mode="chinese_draft", machine_draft=True, review_status="pending",
-                     movie_note="普通中文系统配音机器初稿，待听审；原片音乐与音效未保留。人物语气音色模拟将在后续阶段提供。")
+                     movie_note=f"中文系统配音机器初稿，待听审。{source_sound_note}")
         segments = value["segments"]
         segments.sort(key=lambda s: (s["start_ms"], s["end_ms"]))
         validate_project(value)
@@ -584,7 +641,7 @@ def project_chinese_movie(project_id: str):
             next_start = segments[index + 1]["start_ms"] if index + 1 < len(segments) else source_duration
             original_end = segment.get("source_end_ms", segment["end_ms"])
             gap_end = min(next_start, original_end + 10000, source_duration)
-            if not _reusable_movie_clip(folder, segment, voice["id"], gap_end):
+            if not _reusable_movie_clip(folder, segment, voice_by_speaker[segment["speaker_id"]], gap_end):
                 # A previous extension belongs to its old audio and following gap.
                 segment.pop("source_end_ms", None)
                 if segment["start_ms"] < original_end < segment["end_ms"]:
@@ -593,6 +650,8 @@ def project_chinese_movie(project_id: str):
         pending_ids = {segments[index]["id"] for index, _ in pending_clips}
         invalidate(value, pending_ids)
         checkpoint()
+        if recognized_here:
+            providers.clear_local_asr_checkpoints(folder)
 
         progress(35, "正在将英文对白翻译为中文；保留已编辑的译文…", stage="translate")
         pending = [s for s in value["segments"] if not s["translation"].strip()]
@@ -624,6 +683,7 @@ def project_chinese_movie(project_id: str):
             clips.mkdir(parents=True, exist_ok=True)
             raw_dir.mkdir(exist_ok=True)
         overflow = []
+        last_checkpoint = monotonic()
         try:
             with media.speech_session():
                 for count, (index, gap_end) in enumerate(pending_clips):
@@ -632,8 +692,9 @@ def project_chinese_movie(project_id: str):
                              f"正在生成中文配音 {count + 1} / {len(pending_clips)}…", stage="synthesize")
                     raw = raw_dir / f"movie-{uuid4().hex}.wav"
                     clip = clips / f"{segment['id']}.wav"
+                    voice_id = voice_by_speaker[segment["speaker_id"]]
                     try:
-                        media.synthesize_system(segment["translation"], voice["id"], raw)
+                        media.synthesize_system(segment["translation"], voice_id, raw)
                         window = segment["end_ms"] - segment["start_ms"]
                         result = media.render_segment(raw, clip, window)
                         if result["duration_ms"] > window and gap_end > segment["end_ms"]:
@@ -654,9 +715,12 @@ def project_chinese_movie(project_id: str):
                         if result["duration_ms"] > segment["end_ms"] - segment["start_ms"]:
                             overflow.append(index + 1)
                         else:
-                            segment["movie_clip_stamp"] = _movie_clip_stamp(segment, voice["id"], clip)
+                            segment["movie_clip_stamp"] = _movie_clip_stamp(segment, voice_id, clip)
                     finally:
                         raw.unlink(missing_ok=True)
+                    if (count + 1) % _MOVIE_CHECKPOINT_CLIPS == 0 or monotonic() - last_checkpoint >= _MOVIE_CHECKPOINT_SECONDS:
+                        checkpoint()
+                        last_checkpoint = monotonic()
         finally:
             checkpoint()
         if overflow:
@@ -671,6 +735,72 @@ def project_chinese_movie(project_id: str):
         return value
 
     return start_job(project_id, "chinese-movie", work)
+
+
+def _background_project(project_id: str, revision: int) -> dict:
+    project = store.read(project_id)
+    ensure_idle(project)
+    if project["revision"] != revision:
+        raise HTTPException(409, "项目已有更新，请重新载入后再修改背景音轨")
+    return project
+
+
+def _remove_background_file(folder: Path, track: dict | None) -> None:
+    if track:
+        try:
+            media.background_audio_path(folder, track["filename"]).unlink(missing_ok=True)
+        except (OSError, media.MediaError):
+            log.warning("Could not remove previous background audio for %s", folder.name)
+
+
+@app.post("/api/projects/{project_id}/background-audio")
+async def project_background_upload(project_id: str, file: UploadFile = File(...), revision: int = Form(...),
+                                    rights_confirmed: bool = Form(False), gain_db: int = Form(-12, ge=-30, le=0)):
+    project = _background_project(project_id, revision)
+    if not rights_confirmed or not project.get("rights_confirmed"):
+        raise HTTPException(400, "请确认有权使用此独立音轨，且音轨不包含原片对白")
+    source_name = Path((file.filename or "").replace("\\", "/")).name
+    suffix = Path(source_name).suffix.lower()
+    if suffix not in media.BACKGROUND_AUDIO_SUFFIXES:
+        raise HTTPException(400, "请选择 WAV、MP3、M4A、AAC、FLAC、OGG 或 Opus 音频")
+    folder = store.project_dir(project_id)
+    filename = f"{uuid4().hex}{suffix}"
+    with tempfile.TemporaryDirectory(prefix="background-upload-", dir=folder) as temporary:
+        staged = Path(temporary) / filename
+        await save_upload(file, staged, MAX_VIDEO_BYTES)
+        try:
+            duration = await run_in_threadpool(media.probe_background_audio, staged)
+            target = media.background_audio_path(folder, filename)
+        except media.MediaError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        with store.lock(project_id):
+            project = _background_project(project_id, revision)
+            previous = project.get("background_audio")
+            target.parent.mkdir(exist_ok=True)
+            staged.replace(target)
+            project["background_audio"] = {
+                "filename": filename, "source_name": source_name[:255], "duration_ms": duration, "gain_db": gain_db,
+            }
+            project["outputs"] = []
+            try:
+                store.save(project)
+            except Exception:
+                target.unlink(missing_ok=True)
+                raise
+    _remove_background_file(folder, previous)
+    return store.public(project)
+
+
+@app.delete("/api/projects/{project_id}/background-audio")
+def project_background_remove(project_id: str, revision: int):
+    with store.lock(project_id):
+        project = _background_project(project_id, revision)
+        previous = project.pop("background_audio", None)
+        if previous:
+            project["outputs"] = []
+            store.save(project)
+    _remove_background_file(store.project_dir(project_id), previous)
+    return store.public(project)
 
 
 @app.post("/api/projects/{project_id}/export")

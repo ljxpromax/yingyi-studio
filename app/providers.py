@@ -19,13 +19,15 @@ import threading
 import wave
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
+from hashlib import sha256
 from pathlib import Path
 from typing import Callable
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import httpx
 
-from . import media
+from . import media, store
 
 Progress = Callable[[int, str], None]
 _MAX_TRANSCRIPTION_BYTES = 25_000_000
@@ -36,6 +38,7 @@ _WHISPER_LOCK = threading.Lock()
 _LOCAL_SAMPLE_RATE = 16_000
 _LOCAL_CORE_SECONDS = 120
 _LOCAL_OVERLAP_SECONDS = 3
+_LOCAL_ASR_CHECKPOINT_VERSION = 1
 _ALLOWED_LOCAL_MODELS = {
     "tiny.en", "base.en", "small.en", "medium.en", "small", "medium", "large-v3"
 }
@@ -348,58 +351,145 @@ def _local_utterances(spans):
         yield pending
 
 
+def _asr_resume_dir(folder: Path) -> Path:
+    return folder / "work" / "local-asr-resume"
+
+
+def clear_local_asr_checkpoints(folder: Path) -> None:
+    """Remove resume data only after the completed transcript has been saved."""
+    root = _asr_resume_dir(folder)
+    try:
+        for pattern in ("audio.wav", "audio.json", "audio-*.tmp.wav", "chunk-*.json", ".*.tmp"):
+            for path in root.glob(pattern):
+                path.unlink(missing_ok=True)
+        root.rmdir()
+    except OSError:
+        # A durable transcript remains valid if the scratch files are in use.
+        pass
+
+
+def _local_asr_key(source: Path, model_name: str, engine_version: str) -> str:
+    info = source.stat()
+    fields = [
+        _LOCAL_ASR_CHECKPOINT_VERSION, model_name, engine_version,
+        source.name, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+        _LOCAL_SAMPLE_RATE, _LOCAL_CORE_SECONDS, _LOCAL_OVERLAP_SECONDS,
+    ]
+    return sha256(json.dumps(fields, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _local_resume_audio(source: Path, root: Path, key: str, progress: Progress) -> Path:
+    audio = root / "audio.wav"
+    metadata = root / "audio.json"
+    try:
+        record = json.loads(metadata.read_text(encoding="utf-8"))
+        info = audio.stat()
+        if record == {"key": key, "size": info.st_size, "mtime_ns": info.st_mtime_ns}:
+            progress(5, "已恢复本机识别音轨")
+            return audio
+    except (OSError, ValueError):
+        pass
+
+    progress(5, "正在本机提取英文音轨")
+    root.mkdir(parents=True, exist_ok=True)
+    for path in root.glob("audio-*.tmp.wav"):
+        path.unlink(missing_ok=True)
+    pending = root / f"audio-{uuid4().hex}.tmp.wav"
+    try:
+        media.extract_audio(source, pending)
+        os.replace(pending, audio)
+        info = audio.stat()
+        store.atomic_json(metadata, {"key": key, "size": info.st_size, "mtime_ns": info.st_mtime_ns})
+    finally:
+        pending.unlink(missing_ok=True)
+    return audio
+
+
+def _saved_asr_spans(path: Path, key: str, window: list[int]) -> list[dict] | None:
+    try:
+        if path.stat().st_size > 16 * 1024**2:
+            return None
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict) or record.get("key") != key or record.get("window") != window:
+        return None
+    spans = record.get("spans")
+    if not isinstance(spans, list):
+        return None
+    for span in spans:
+        if not isinstance(span, dict):
+            return None
+        start, end = span.get("start_ms"), span.get("end_ms")
+        flags = span.get("flags")
+        if (type(start) is not int or type(end) is not int or not 0 <= start < end
+                or not window[1] <= (start + end) // 2 < window[2]
+                or not isinstance(span.get("text"), str) or not 0 < len(span["text"]) <= 8000
+                or not isinstance(span.get("prefix"), str) or type(span.get("whole")) is not bool
+                or not isinstance(flags, list) or any(not isinstance(flag, str) for flag in flags)):
+            return None
+    return spans
+
+
 def _transcribe_local(source: Path, folder: Path, settings: dict, progress: Progress) -> dict:
     if not _has_module("faster_whisper"):
         raise ProviderError("尚未安装本地识别引擎。请运行 install-local-asr.ps1，或改用云端识别。")
     model_name = settings.get("whisper_model") or "base.en"
     if model_name not in _ALLOWED_LOCAL_MODELS:
         raise ProviderError("本地识别模型无效，请在设置中选择支持的 Whisper 模型。")
-    work = folder / "work"
-    work.mkdir(parents=True, exist_ok=True)
+    resume = _asr_resume_dir(folder)
     segments = []
     try:
-        from faster_whisper import WhisperModel
-        with tempfile.TemporaryDirectory(prefix="asr-", dir=work) as temporary:
-            audio = Path(temporary) / "transcription.wav"
-            progress(5, "正在本机提取英文音轨")
-            media.extract_audio(source, audio)
-            progress(12, "正在加载本地识别模型；首次使用需联网下载模型权重")
-            # Hold the inference lock before allocating waveform or model memory.
-            with _WHISPER_LOCK, closing(_local_wave_chunks(audio)) as chunks:
-                if model_name not in _WHISPER_MODELS:
-                    _WHISPER_MODELS.clear()
-                    _WHISPER_MODELS[model_name] = WhisperModel(
-                        model_name, device="cpu", compute_type="int8",
-                        download_root=str(_PROJECT_ROOT / "data" / "models"),
-                    )
-                model = _WHISPER_MODELS[model_name]
-                progress(20, "正在本机识别；此引擎不区分说话人，结果将标为旁白")
-                total_ms, last_percent = 0, 20
+        import faster_whisper
+        key = _local_asr_key(source, model_name, getattr(faster_whisper, "__version__", ""))
+        audio = _local_resume_audio(source, resume, key, progress)
+        # Hold the inference lock before allocating waveform or model memory.
+        with _WHISPER_LOCK, closing(_local_wave_chunks(audio)) as chunks:
+            progress(20, "正在本机识别；此引擎不区分说话人，结果将标为旁白")
+            total_ms, last_percent = 0, 20
 
-                def report(position_ms: int) -> None:
-                    nonlocal last_percent
-                    percent = min(95, 20 + position_ms * 75 // total_ms)
-                    if percent > last_percent:
-                        last_percent = percent
-                        progress(percent, f"已识别 {len(segments)} 条英文台词")
+            def report(position_ms: int, *, restored: bool = False) -> None:
+                nonlocal last_percent
+                percent = min(95, 20 + position_ms * 75 // total_ms)
+                if percent > last_percent:
+                    last_percent = percent
+                    message = "正在恢复已完成的识别片段" if restored else f"已识别 {len(segments)} 条英文台词"
+                    progress(percent, message)
 
-                def decoded_spans():
-                    nonlocal total_ms
-                    for waveform, offset_ms, retained_ms, total_ms in chunks:
-                        items, _ = model.transcribe(
+            def decoded_spans():
+                nonlocal total_ms
+                for index, (waveform, offset_ms, retained_ms, total_ms) in enumerate(chunks):
+                    chunk_path = resume / f"chunk-{index:04}.json"
+                    window = [offset_ms, *retained_ms, total_ms]
+                    spans = _saved_asr_spans(chunk_path, key, window)
+                    restored = spans is not None
+                    if spans is None:
+                        if model_name not in _WHISPER_MODELS:
+                            progress(last_percent, "正在加载本地识别模型；首次使用需联网下载模型权重")
+                            _WHISPER_MODELS.clear()
+                            _WHISPER_MODELS[model_name] = faster_whisper.WhisperModel(
+                                model_name, device="cpu", compute_type="int8",
+                                download_root=str(_PROJECT_ROOT / "data" / "models"),
+                            )
+                        items, _ = _WHISPER_MODELS[model_name].transcribe(
                             waveform, language="en", beam_size=5, vad_filter=True,
                             word_timestamps=True, condition_on_previous_text=True,
                         )
-                        yield from _local_spans(items, offset_ms, retained_ms)
-                        del items, waveform
-                        report(retained_ms[1])
+                        spans = list(_local_spans(items, offset_ms, retained_ms))
+                        del items
+                        store.atomic_json(chunk_path, {"key": key, "window": window, "spans": spans})
+                    del waveform
+                    yield from spans
+                    report(retained_ms[1], restored=restored)
 
-                for row in _local_utterances(decoded_spans()):
-                    segments.append(_segment(len(segments) + 1, row["start_ms"], row["end_ms"],
-                                             row["text"], "narrator", row["flags"]))
-                    if len(segments) > 20000:
-                        raise ProviderError("识别片段超过 20,000 条，请拆分视频后处理。")
-                    report(row["end_ms"])
+            for row in _local_utterances(decoded_spans()):
+                segments.append(
+                    _segment(len(segments) + 1, row["start_ms"], row["end_ms"],
+                             row["text"], "narrator", row["flags"])
+                )
+                if len(segments) > 20000:
+                    raise ProviderError("识别片段超过 20,000 条，请拆分视频后处理。")
+                report(row["end_ms"])
     except (ProviderError, media.MediaError):
         raise
     except Exception:
@@ -408,6 +498,7 @@ def _transcribe_local(source: Path, folder: Path, settings: dict, progress: Prog
             "或改用较小的模型；也可导入英文字幕。"
         ) from None
     if not segments:
+        clear_local_asr_checkpoints(folder)
         raise ProviderError("没有识别到可用英文对白，请检查视频音轨或导入英文字幕。")
     _mark_overlaps(segments)
     return {"segments": segments, "speakers": [_narrator()]}

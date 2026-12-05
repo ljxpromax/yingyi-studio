@@ -36,6 +36,8 @@ function hydrateIcons(root = document) { $$("[data-icon]", root).forEach(el => {
 function esc(value) { return String(value ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]); }
 function color(value) { return /^#[0-9a-f]{6}$/i.test(value || "") ? value : "#91a57e"; }
 const state = { project: null, projects: [], settings: null, health: null, dirty: false, editVersion: 0, savePromise: null, autosave: null, polling: null, pollToken: 0, selected: null, busy: false, lastJob: "", audioId: null, switchToken: 0, authorizedVoices: new Map() };
+const editor = { page: 0, timelineStart: 0, timelineEnd: 0, fullEditVersion: 0, edits: new Map() };
+const SEGMENT_PAGE_SIZE = 40;
 const cloudVoices = ["alloy", "ash", "ballad", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer", "verse"];
 const speakerColors = ["#82956a", "#bda07b", "#7f9f9b", "#a490af", "#ad907e", "#8998b1"];
 const actionLabels = { transcribe: "识别对白", translate: "翻译台词", synthesize: "生成配音", export: "导出作品", "chinese-movie": "生成中文版电影", clone: "创建授权音色", clone_voice: "创建授权音色", demo: "制作本地示例" };
@@ -109,30 +111,38 @@ function rememberAuthorizedVoices(project) {
   });
 }
 function defaultNarrator() { return { id: "narrator", name: "旁白", color: "#94a3b8", voice_provider: "system", voice_id: preferredVoice(), authorization: null }; }
+function sortSegments(segments) { segments.sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms); }
 function normalizeProject(project) {
   project.segments ||= [];
+  sortSegments(project.segments);
   project.speakers ||= [];
   if (!project.speakers.some(s => s.id === "narrator")) project.speakers.push(defaultNarrator());
   project.outputs ||= [];
   rememberAuthorizedVoices(project);
   return project;
 }
+function openProjectEditor(project) {
+  state.project = normalizeProject(project);
+  state.dirty = false;
+  state.selected = null;
+  editor.page = 0;
+  editor.fullEditVersion = 0;
+  editor.edits.clear();
+}
 function setSaveState(text, bad = false) {
   $("#save-state").innerHTML = `<span class="status-dot" style="background:${bad ? "#bd9271" : "#99b084"}"></span>${esc(text)}`;
 }
-function markDirty({ invalidateAll = false, segmentId = null } = {}) {
+function markDirty({ segment = null, invalidateAudio = false } = {}) {
   if (!state.project) return;
   state.dirty = true;
-  state.editVersion++;
+  const version = ++state.editVersion;
+  if (segment) editor.edits.set(segment.id, version);
+  else editor.fullEditVersion = version;
   state.project.outputs = [];
-  if (invalidateAll || segmentId) {
-    state.project.segments.forEach(segment => {
-      if (invalidateAll || segment.id === segmentId) {
-        segment.audio_url = null;
-        segment.generated_duration_ms = null;
-        segment.status = "draft";
-      }
-    });
+  if (invalidateAudio) {
+    segment.audio_url = null;
+    segment.generated_duration_ms = null;
+    segment.status = "draft";
   }
   setSaveState("有修改 · 即将保存");
   renderOutputs();
@@ -143,30 +153,51 @@ function markDirty({ invalidateAll = false, segmentId = null } = {}) {
 }
 async function saveProject() {
   clearTimeout(state.autosave);
-  if (state.savePromise) await state.savePromise;
+  while (state.savePromise) await state.savePromise;
   if (!state.project || !state.dirty) return state.project;
   if (running()) throw new Error("任务正在运行，请等待处理完成后保存编辑。");
-  const project = state.project, projectId = project.id, version = state.editVersion;
-  const payload = JSON.parse(JSON.stringify({ revision: project.revision, name: project.name, target_language: project.target_language, segments: project.segments, speakers: project.speakers }));
+  const project = state.project, version = state.editVersion;
+  const full = Boolean(editor.fullEditVersion);
+  const url = `/api/projects/${encodeURIComponent(project.id)}`;
+  const request = full
+    ? api(url, { method: "PUT", body: { revision: project.revision, name: project.name, target_language: project.target_language,
+      segments: project.segments, speakers: project.speakers } })
+    : api(`${url}/segments`, { method: "PATCH", body: { revision: project.revision,
+      segments: project.segments.filter(segment => editor.edits.has(segment.id)) } });
   setSaveState("正在保存…");
-  state.savePromise = api(`/api/projects/${encodeURIComponent(projectId)}`, { method: "PUT", body: payload }).then(result => {
-    if (state.project?.id !== projectId) return result;
-    if (version === state.editVersion) {
+  state.savePromise = request.then(result => {
+    if (state.project?.id !== project.id) return result;
+    if (full && version === state.editVersion) {
       state.project = normalizeProject(result);
-      state.dirty = false;
-      setSaveState("已保存至本地");
-      if (!document.activeElement?.matches(".segments textarea, .segments input, .speakers input, .speakers select")) {
-        renderSegments();
-        renderSpeakers();
-      }
     } else {
-      state.project.revision = result.revision;
-      state.project.updated_at = result.updated_at;
-      setSaveState("有修改 · 即将保存");
+      project.revision = result.revision;
+      project.updated_at = result.updated_at;
+      if (editor.fullEditVersion <= version) {
+        const saved = new Map(result.segments.map(segment => [segment.id, segment]));
+        project.segments = project.segments.map(segment => saved.has(segment.id) && (editor.edits.get(segment.id) || 0) <= version
+          ? saved.get(segment.id) : segment);
+        if (full) {
+          project.speakers = result.speakers;
+          rememberAuthorizedVoices(project);
+        }
+      }
     }
-    updateSummary(result);
+    for (const [id, editedAt] of editor.edits) {
+      if (editedAt <= version) editor.edits.delete(id);
+    }
+    if (editor.fullEditVersion <= version) editor.fullEditVersion = 0;
+    state.dirty = Boolean(editor.fullEditVersion || editor.edits.size);
+    setSaveState(state.dirty ? "有修改 · 即将保存" : "已保存至本地");
+    if (!state.dirty) {
+      renderTimeline();
+      if (!document.activeElement?.matches(".segments textarea, .segments input, .segments select, .speakers input, .speakers select")) {
+        renderSegments();
+        if (full) renderSpeakers();
+      }
+    }
+    if (full) updateSummary(state.project);
     renderControls();
-    return result;
+    return state.project;
   }).finally(() => { state.savePromise = null; });
   return state.savePromise;
 }
@@ -184,9 +215,18 @@ function renderProjectList() {
   $("#project-count").textContent = state.projects.length;
   $("#project-list").innerHTML = state.projects.length ? state.projects.map(p => `<button class="project-item${p.id === state.project?.id ? " active" : ""}" data-project="${esc(p.id)}" title="${esc(p.name)}"${p.id === state.project?.id ? ' aria-current="page"' : ""}><span>${icon("film")}</span><span><b>${esc(p.name || "未命名项目")}</b><small>${p.media?.duration_ms ? time(p.media.duration_ms, false) + " · " : ""}英文 → ${esc(languageName(p.target_language || "zh-CN"))}</small></span></button>`).join("") : '<p class="sidebar-empty">每一个好故事，<br>都值得被更多人听见。</p>';
 }
+function cueOverflows(segment) {
+  return Boolean(segment.audio_url) && segment.generated_duration_ms > segment.end_ms - segment.start_ms;
+}
+function overflowCueTiming(segment) {
+  if (!cueOverflows(segment)) return "";
+  const window = segment.end_ms - segment.start_ms;
+  const generated = Number(segment.generated_duration_ms);
+  return '<div class="segment-flags overflow-timing">可用 ' + window + ' 毫秒 · 配音 ' + generated + ' 毫秒 · 超出 ' + (generated - window) + ' 毫秒</div>';
+}
 function renderControls() {
   const p = state.project, isLocked = locked(), hasSegments = !!p?.segments.length, hasTranslation = p?.segments.some(s => s.translation?.trim()), hasAudio = p?.segments.some(s => s.audio_url);
-  const readyForExport = hasSegments && p.segments.every(s => s.audio_url && s.status === "ready");
+  const readyForExport = hasSegments && p.segments.every(s => s.audio_url && s.status === "ready" && !cueOverflows(s));
   const disabled = {
     "chinese-movie-button": isLocked || !!(p && p.target_language !== "zh-CN"),
     "save-button": !p || isLocked || !state.dirty,
@@ -201,10 +241,21 @@ function renderControls() {
     "add-speaker-button": !p || isLocked,
     "add-segment-button": !p || isLocked,
     "import-subtitles-button": !p || isLocked,
+    "background-audio-button": !p || isLocked,
+    "remove-background-button": !p?.background_audio || isLocked,
     "demo-button": state.busy,
     "review-all-button": !hasAudio || isLocked || p.segments.every(s => s.status === "ready")
   };
   Object.entries(disabled).forEach(([id, value]) => { $("#" + id).disabled = value; });
+  const overflowButton = $("#job-edit-overflow");
+  overflowButton.classList.toggle("hidden", isLocked || !p?.segments.some(cueOverflows));
+  const background = p?.background_audio;
+  $("#background-controls").classList.toggle("hidden", !p);
+  $("#background-track-info").textContent = background ? background.source_name + " · " + background.gain_db + " dB" : "可添加独立音乐和音效";
+  $("#background-audio-button").textContent = background ? "更换背景音轨" : "添加背景音轨";
+  $("#remove-background-button").classList.toggle("hidden", !background);
+  $("#export-audio-note").textContent = background ? "已添加背景音轨，导出时将混入主音轨。人物分轨保留独立对白。"
+    : "MP4 使用原画面与新配音。可添加独立的音乐和音效轨。";
   $$(".segments textarea,.segments input,.segments select,.speakers input,.speakers select,.segment-controls button,.voice-card button").forEach(el => {
     el.disabled = isLocked || el.dataset.unavailable === "true";
   });
@@ -219,7 +270,8 @@ function renderControls() {
   });
   $("#chinese-movie-button-label").textContent = !p ? "导入英文电影" : movieJob && running() ? "正在生成中文版…" : movieOutput() ? "重新生成中文版电影" : "生成中文版电影";
   $("#movie-flow-hint").textContent = !p ? "导入后即可一键生成" : p.target_language !== "zh-CN" ? "一键成片仅支持简体中文，请新建中文项目" : running() ? "处理期间请保持软件开启" : p.segments.length ? "保留现有台词与译文，重新配音合成" : "点一次，自动完成识别到成片";
-  $("#export-button").title = readyForExport ? "导出已校审的配音作品" : "所有台词生成配音并校审后即可导出";
+  $("#export-button").title = readyForExport ? "导出已校审的配音作品"
+    : p?.segments.some(cueOverflows) ? "请先处理超窗台词" : "所有台词生成配音并校审后即可导出";
   $("#transcribe-button").title = state.settings?.asr_provider === "cloud" ? "云端识别：音频将发送至配置的 API 服务，可能产生费用" : "本地 Whisper 识别：首次使用可能下载模型";
   $("#translate-button").title = state.settings?.translation_provider === "cloud" ? "云端翻译：台词将发送至配置的 API 服务，可能产生费用" : "使用已安装的本地翻译模型";
 }
@@ -277,18 +329,45 @@ function renderProject() {
   renderJob();
   renderControls();
 }
+function segmentPage() {
+  const segments = state.project?.segments || [];
+  const count = Math.max(1, Math.ceil(segments.length / SEGMENT_PAGE_SIZE));
+  editor.page = Math.max(0, Math.min(editor.page, count - 1));
+  const offset = editor.page * SEGMENT_PAGE_SIZE;
+  return { offset, count, rows: segments.slice(offset, offset + SEGMENT_PAGE_SIZE), total: segments.length };
+}
+function showSegmentPage(page) {
+  editor.page = page;
+  renderTimeline();
+  renderSegments();
+}
+function showPlaybackPage() {
+  const current = ($("#video").currentTime || 0) * 1000;
+  const index = state.project?.segments.findLastIndex(segment => segment.start_ms <= current) ?? -1;
+  showSegmentPage(Math.floor(Math.max(0, index) / SEGMENT_PAGE_SIZE));
+}
 function renderTimeline() {
   const p = state.project;
   if (!p) return;
-  if (!p.segments.length) {
+  const { offset, rows, total: cueCount } = segmentPage();
+  editor.timelineStart = 0;
+  editor.timelineEnd = duration();
+  if (!rows.length) {
     $("#timeline").innerHTML = '<div class="timeline-empty"><div class="empty-wave" aria-hidden="true"></div><span>点击「识别对白」或导入字幕，建立对白时间轴</span></div>';
     updateClock(); return;
   }
-  const total = duration() || 1;
-  const speakers = p.speakers.filter(s => p.segments.some(seg => seg.speaker_id === s.id));
-  $("#timeline").innerHTML = `<div class="timeline-ruler">${[0, .2, .4, .6, .8, 1].map(v => `<span>${time(total * v, false)}</span>`).join("")}</div>${speakers.map(s => `<div class="timeline-row"><span class="timeline-speaker" title="${esc(s.name)}">${esc(s.name)}</span><div class="timeline-track">${p.segments.filter(seg => seg.speaker_id === s.id).map(seg => {
-    const left = Math.max(0, Math.min(100, seg.start_ms / total * 100));
-    const width = Math.min(100 - left, Math.max(.15, (seg.end_ms - seg.start_ms) / total * 100));
+  if (offset) editor.timelineStart = rows[0].start_ms;
+  if (offset + rows.length < cueCount) editor.timelineEnd = Math.max(...rows.map(segment => segment.end_ms));
+  const span = Math.max(1, editor.timelineEnd - editor.timelineStart);
+  const groups = new Map();
+  for (const segment of rows) {
+    if (!groups.has(segment.speaker_id)) groups.set(segment.speaker_id, []);
+    groups.get(segment.speaker_id).push(segment);
+  }
+  const speakers = p.speakers.filter(speaker => groups.has(speaker.id));
+  $("#timeline").innerHTML = `<div class="timeline-ruler">${[0, .2, .4, .6, .8, 1].map(v => `<span>${time(editor.timelineStart + span * v, false)}</span>`).join("")}</div>${speakers.map(s => `<div class="timeline-row"><span class="timeline-speaker" title="${esc(s.name)}">${esc(s.name)}</span><div class="timeline-track">${groups.get(s.id).map(seg => {
+    const left = Math.max(0, Math.min(100, (seg.start_ms - editor.timelineStart) / span * 100));
+    const width = Math.min(100 - left, Math.max(.15, (seg.end_ms - seg.start_ms) / span * 100));
     return `<button class="timeline-clip${seg.id === state.selected ? " selected" : ""}" data-seek="${esc(seg.id)}" style="left:${left}%;width:${width}%;--speaker-color:${color(s.color)}" title="${esc(`${time(seg.start_ms)} · ${s.name} · ${seg.translation || seg.text}`)}" aria-label="${esc(`定位 ${s.name} ${time(seg.start_ms)} 的台词`)}">${esc(seg.translation || seg.text || "待编辑")}</button>`;
   }).join("")}<span class="playhead"></span></div></div>`).join("")}`;
   updateClock();
@@ -296,21 +375,38 @@ function renderTimeline() {
 function renderSegments() {
   const p = state.project;
   if (!p) return;
-  $("#segment-count").textContent = p.segments.length;
+  const { offset, rows, count, total } = segmentPage();
+  $("#segment-pager").classList.toggle("hidden", count <= 1);
+  $("#segment-page-range").textContent = total ? `第 ${offset + 1}–${offset + rows.length} 句，共 ${total} 句` : "";
+  $("#segment-page-count").textContent = `/ ${count}`;
+  const jump = $("#segment-page-number");
+  jump.max = count;
+  jump.value = editor.page + 1;
+  $("#segment-page-prev").disabled = editor.page === 0;
+  $("#segment-page-next").disabled = editor.page >= count - 1;
+  $("#segment-count").textContent = total;
   $("#script-hint").textContent = p.segments.length ? `${p.segments.filter(s => s.audio_url).length} / ${p.segments.length} 句已配音 · 自动保存` : "按时间校审，逐句打磨表达";
   renderReviewStatus();
   if (!p.segments.length) {
     $("#segments").innerHTML = `<div class="empty-script"><span class="empty-icon">${icon("captions")}</span><b>开始聆听这个故事</b><p>识别视频中的英文对白，或导入 SRT / VTT 字幕。</p></div>`;
     return;
   }
-  const speakerOptions = selected => p.speakers.map(s => `<option value="${esc(s.id)}"${s.id === selected ? " selected" : ""}>${esc(s.name)}</option>`).join("");
-  $("#segments").innerHTML = p.segments.map((s, index) => `<article class="segment-row${state.selected === s.id ? " selected" : ""}" data-segment="${esc(s.id)}" aria-label="第 ${index + 1} 句台词">
+  const options = new Map();
+  const speakerOptions = selected => {
+    if (!options.has(selected)) options.set(selected, p.speakers.map(s => `<option value="${esc(s.id)}"${s.id === selected ? " selected" : ""}>${esc(s.name)}</option>`).join(""));
+    return options.get(selected);
+  };
+  $("#segments").innerHTML = rows.map((s, pageIndex) => {
+    const index = offset + pageIndex;
+    return `<article class="segment-row${state.selected === s.id ? " selected" : ""}" data-segment="${esc(s.id)}" aria-label="第 ${index + 1} 句台词">
     <div class="segment-meta"><div class="segment-times"><input type="text" inputmode="decimal" data-field="start_ms" value="${time(s.start_ms)}" aria-label="第 ${index + 1} 句起始时间" title="起始时间，分:秒.毫秒"><input type="text" inputmode="decimal" data-field="end_ms" value="${time(s.end_ms)}" aria-label="第 ${index + 1} 句结束时间" title="结束时间，分:秒.毫秒"></div><select data-field="speaker_id" aria-label="第 ${index + 1} 句说话人">${speakerOptions(s.speaker_id)}</select></div>
     <div class="segment-text"><textarea data-field="text" rows="2" spellcheck="false" aria-label="第 ${index + 1} 句英文原文" placeholder="输入英文原文">${esc(s.text)}</textarea><div class="segment-footer"><button class="text-button" data-action="seek" data-id="${esc(s.id)}" title="定位到视频中的这句台词">${icon("play")} 原片定位</button></div></div>
     <div class="segment-text translation" data-language="${esc(languageName())}"><textarea data-field="translation" rows="2" spellcheck="false" aria-label="第 ${index + 1} 句${esc(languageName())}译文" placeholder="翻译后在这里校审目标语言表达">${esc(s.translation)}</textarea><div class="segment-footer"><span class="${s.audio_url ? "ready-badge" : "review-badge"}">${s.audio_url ? "配音已生成" : s.translation ? "等待生成配音" : "等待翻译"}</span>${s.generated_duration_ms ? `<span>${(s.generated_duration_ms / 1000).toFixed(2)} s</span>` : ""}${s.audio_url ? `<label class="review-toggle"><input type="checkbox" data-field="reviewed"${s.status === "ready" ? " checked" : ""} aria-label="第 ${index + 1} 句已校审">已校审</label>` : ""}</div></div>
     <div class="segment-controls"><button class="icon-button small" data-action="preview" data-id="${esc(s.id)}" aria-label="试听第 ${index + 1} 句配音" title="试听配音"${!s.audio_url ? ' disabled data-unavailable="true"' : ""}>${icon("volume")}</button><button class="icon-button small" data-action="synthesize-one" data-id="${esc(s.id)}" aria-label="重新生成第 ${index + 1} 句" title="生成这句配音"${!s.translation?.trim() ? ' disabled data-unavailable="true"' : ""}>${icon("sparkles")}</button><button class="icon-button small" data-action="delete-segment" data-id="${esc(s.id)}" aria-label="删除第 ${index + 1} 句台词" title="删除台词">${icon("trash")}</button></div>
     ${s.flags?.length ? `<div class="segment-flags">${s.flags.map(esc).join(" · ")}</div>` : ""}
-  </article>`).join("");
+    ${overflowCueTiming(s)}
+  </article>`;
+  }).join("");
   renderControls();
 }
 function renderReviewStatus() {
@@ -370,7 +466,7 @@ function renderMovieResult() {
   $("#movie-result-note").textContent = draft ? "机器翻配初稿 · 待听审。请检查对白含义、发音和时间同步。" : "配音电影已生成，可直接播放或下载 MP4。";
   $("#movie-download").href = output.url;
   $("#movie-download").download = output.name;
-  $("#movie-file-info").textContent = `${output.name} · ${time(duration(), false)}${output.size ? " · " + formatBytes(output.size) : ""} · 原画面 + ${languageName()}配音`;
+  $("#movie-file-info").textContent = `${output.name} · ${time(duration(), false)}${output.size ? " · " + formatBytes(output.size) : ""} · 原画面 + ${languageName()}配音${p.background_audio ? " + 背景音轨" : ""}`;
   const versionedUrl = url => `${url}${url.includes("?") ? "&" : "?"}v=${encodeURIComponent(p.updated_at || p.revision || "")}`;
   const playbackUrl = versionedUrl(output.url);
   const subtitles = p.outputs.find(item => item.name === "subtitles.vtt");
@@ -401,13 +497,17 @@ function formatBytes(bytes) { return bytes > 1048576 ? (bytes / 1048576).toFixed
 function updateClock() {
   const current = ($("#video").currentTime || 0) * 1000;
   $("#timeline-clock").textContent = `${time(current)} / ${time(duration())}`;
-  $$(".playhead").forEach(el => { el.style.left = `${Math.min(100, current / (duration() || 1) * 100)}%`; });
+  const span = Math.max(1, editor.timelineEnd - editor.timelineStart);
+  const position = Math.max(0, Math.min(100, (current - editor.timelineStart) / span * 100));
+  $$(".playhead").forEach(el => { el.style.left = `${position}%`; });
 }
 function selectSegment(id, scroll = false) {
-  const seg = state.project?.segments.find(s => s.id === id);
-  if (!seg) return;
+  const index = state.project?.segments.findIndex(segment => segment.id === id) ?? -1;
+  if (index < 0) return;
   state.selected = id;
-  $("#video").currentTime = seg.start_ms / 1000;
+  $("#video").currentTime = state.project.segments[index].start_ms / 1000;
+  const page = Math.floor(index / SEGMENT_PAGE_SIZE);
+  if (page !== editor.page) showSegmentPage(page);
   $$(".segment-row").forEach(el => el.classList.toggle("selected", el.dataset.segment === id));
   $$(".timeline-clip").forEach(el => el.classList.toggle("selected", el.dataset.seek === id));
   if (scroll) $$(".segment-row").find(el => el.dataset.segment === id)?.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -421,9 +521,7 @@ async function loadProject(id) {
   $("#audio-preview").pause();
   const project = await api(`/api/projects/${encodeURIComponent(id)}`);
   if (token !== state.switchToken) return;
-  state.project = normalizeProject(project);
-  state.dirty = false;
-  state.selected = null;
+  openProjectEditor(project);
   const selectedUrl = new URL(window.location.href);
   selectedUrl.searchParams.set("project", id);
   window.history.replaceState(null, "", selectedUrl);
@@ -502,6 +600,21 @@ function requireCloud() {
   if (state.settings?.has_api_key) return;
   throw new Error("尚未配置云端 API Key。请打开「模型与偏好设置」填写密钥后重试；云服务会传输相应素材并可能产生费用。");
 }
+async function changeBackground(method, body) {
+  if (!state.project || locked()) return;
+  await withBusy(async () => {
+    await flushEdits();
+    const { id, revision } = state.project;
+    let path = "/api/projects/" + encodeURIComponent(id) + "/background-audio";
+    if (body) body.set("revision", revision);
+    else path += "?revision=" + encodeURIComponent(revision);
+    const project = await api(path, { method, body });
+    if (state.project?.id !== id) return;
+    state.project = normalizeProject(project);
+    updateSummary(project);
+    renderProject();
+  });
+}
 async function startAction(action, body) {
   if (!state.project || locked()) return;
   await withBusy(async () => {
@@ -561,13 +674,14 @@ function addSegment() {
   if (end <= start) { toast("视频已到末尾，请先将播放位置移至要添加台词的时间。", true); return; }
   const segment = { id: crypto.randomUUID(), start_ms: start, end_ms: end, speaker_id: "narrator", text: "", translation: "", status: "draft", flags: [], audio_url: null, generated_duration_ms: null };
   state.project.segments.push(segment);
-  state.project.segments.sort((a, b) => a.start_ms - b.start_ms);
+  sortSegments(state.project.segments);
   state.selected = segment.id;
   markDirty();
-  renderSegments(); renderTimeline(); renderSpeakers();
+  showSegmentPage(Math.floor(state.project.segments.indexOf(segment) / SEGMENT_PAGE_SIZE));
+  renderSpeakers();
   const row = $$(".segment-row").find(el => el.dataset.segment === segment.id);
   row?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-  $("textarea", row)?.focus();
+  row?.querySelector("textarea")?.focus();
 }
 function addSpeaker() {
   if (!state.project || locked()) return;
@@ -583,9 +697,27 @@ async function handleAction(action, id) {
     case "import": openDialog("import-dialog"); break;
     case "chinese-movie":
       if (!state.project) { openDialog("import-dialog"); break; }
-      if (state.project.segments.some(s => s.audio_url) && !confirm("使用普通中文系统声音重新生成配音和电影，将替换本次配音输出；现有台词与译文会保留。继续？")) return;
+      if (state.project.segments.some(s => s.audio_url) && !confirm("一键成片使用各角色选定的中文系统声音，其余角色使用默认声音。已有台词、译文和适用的配音会保留。继续？")) return;
       await startAction("chinese-movie", {}); break;
     case "edit-dialogue": $("#script-title").scrollIntoView({ behavior: "smooth", block: "start" }); break;
+    case "edit-overflow": {
+      const cue = state.project?.segments.find(cueOverflows);
+      if (!cue || locked()) break;
+      selectSegment(cue.id, true);
+      $('[data-segment="' + CSS.escape(cue.id) + '"] textarea[data-field="translation"]')?.focus({ preventScroll: true });
+      break;
+    }
+    case "background-audio":
+      if (!state.project || locked()) break;
+      $("#background-form").reset();
+      $("#background-form").elements.gain_db.value = state.project.background_audio?.gain_db ?? -12;
+      openDialog("background-dialog");
+      break;
+    case "remove-background":
+      if (!state.project?.background_audio || locked() || !confirm("移除此项目的背景音轨？可以随时重新导入。")) break;
+      await changeBackground("DELETE");
+      toast("已移除项目的背景音轨。");
+      break;
     case "settings": showSettings(); break;
     case "save": await flushEdits(); toast("项目已保存至本地"); break;
     case "demo":
@@ -593,7 +725,7 @@ async function handleAction(action, id) {
         await flushEdits();
         toast("正在本机制作示例视频与英文语音，请稍候…");
         const project = await api("/api/projects/demo", { method: "POST" });
-        state.project = normalizeProject(project); state.dirty = false; state.selected = null;
+        openProjectEditor(project);
         updateSummary(project); renderProject(); startPolling();
         toast(project.job?.status === "running" ? "示例正在本机生成，完成后自动载入。中英台词预先编写。" : "本地示例已载入，中英台词预先编写。可直接生成系统音色配音。");
       }); break;
@@ -614,7 +746,10 @@ async function handleAction(action, id) {
       state.project.segments.forEach(segment => { if (segment.audio_url) segment.status = "ready"; });
       markDirty(); renderSegments(); toast("已将有配音的台词标记为已校审，原有质量提示保留。"); break;
     case "clone": openClone(id); break;
-    case "rewind": $("#video").currentTime = 0; updateClock(); break;
+    case "rewind": $("#video").currentTime = 0; showSegmentPage(0); break;
+    case "segment-page-prev": showSegmentPage(editor.page - 1); break;
+    case "segment-page-next": showSegmentPage(editor.page + 1); break;
+    case "segment-page-current": showPlaybackPage(); break;
     case "seek": selectSegment(id); break;
     case "preview": {
       const segment = state.project?.segments.find(s => s.id === id);
@@ -633,6 +768,7 @@ async function handleAction(action, id) {
       if (locked()) return;
       if (!confirm("删除这句台词及其配音？")) return;
       state.project.segments = state.project.segments.filter(s => s.id !== id);
+      if (state.selected === id) state.selected = null;
       markDirty(); renderSegments(); renderTimeline(); renderSpeakers(); break;
     case "delete-speaker":
       if (locked() || id === "narrator") return;
@@ -653,13 +789,19 @@ document.addEventListener("click", event => {
   const button = event.target.closest("[data-action]");
   if (button && !button.disabled) handleAction(button.dataset.action, button.dataset.id).catch(error => toast(error.message, true));
 });
+$("#segment-page-number").addEventListener("change", event => {
+  showSegmentPage(Math.max(0, Math.trunc(Number(event.target.value) || 1) - 1));
+});
+$("#segment-page-number").addEventListener("keydown", event => {
+  if (event.key === "Enter") event.target.blur();
+});
 $("#segments").addEventListener("input", event => {
   const field = event.target.dataset.field;
   if (!["text", "translation"].includes(field) || locked()) return;
   const row = event.target.closest("[data-segment]");
   const segment = state.project.segments.find(s => s.id === row.dataset.segment);
   segment[field] = event.target.value;
-  markDirty({ segmentId: segment.id });
+  markDirty({ segment, invalidateAudio: true });
   const preview = $('[data-action="preview"]', row);
   preview.disabled = true; preview.dataset.unavailable = "true";
   const synth = $('[data-action="synthesize-one"]', row);
@@ -674,7 +816,7 @@ $("#segments").addEventListener("change", event => {
   if (field === "reviewed") {
     if (!segment.audio_url) return;
     segment.status = event.target.checked ? "ready" : "review";
-    markDirty(); return;
+    markDirty({ segment }); return;
   }
   let value = event.target.value;
   if (field !== "speaker_id") {
@@ -687,10 +829,13 @@ $("#segments").addEventListener("change", event => {
     }
     event.target.value = time(value);
   }
+  if (segment[field] === value) return;
   segment[field] = value;
-  markDirty({ segmentId: segment.id });
-  renderTimeline(); renderSpeakers();
-  renderSegments();
+  sortSegments(state.project.segments);
+  state.selected = segment.id;
+  markDirty({ segment, invalidateAudio: true });
+  showSegmentPage(Math.floor(state.project.segments.indexOf(segment) / SEGMENT_PAGE_SIZE));
+  renderSpeakers();
 });
 $("#speakers").addEventListener("input", event => {
   if (event.target.dataset.speakerField !== "name" || locked()) return;
@@ -757,7 +902,7 @@ $("#import-form").addEventListener("submit", event => {
     if (!body.get("file")?.size) throw new Error("请先选择视频文件。");
     body.set("rights_confirmed", "true");
     const project = await api("/api/projects", { method: "POST", body });
-    stopPolling(); state.project = normalizeProject(project); state.dirty = false; state.selected = null;
+    stopPolling(); openProjectEditor(project);
     updateSummary(project); renderProject(); $("#import-dialog").close(); form.reset(); updateImportMode(); $("#file-label").textContent = "选择或拖入英文视频";
     setSaveState("已保存至本地");
     if (generateChinese) {
@@ -780,6 +925,15 @@ $("#settings-form").addEventListener("submit", event => {
     try { state.health = await api("/api/health"); } catch { /* Settings are already saved; do not report a false failure. */ }
   });
 });
+$("#background-form").addEventListener("submit", event => {
+  event.preventDefault();
+  const form = event.target;
+  withForm(form, async () => {
+    await changeBackground("POST", new FormData(form));
+    $("#background-dialog").close();
+    toast("背景音轨已保存。重新生成或导出时会混入主音轨。");
+  });
+});
 $("#settings-dialog").addEventListener("close", () => { $("#settings-form").elements.api_key.value = ""; });
 function updateSubtitleMode() {
   const form = $("#subtitles-form"), timeline = form.elements.mode.value === "timeline";
@@ -799,7 +953,7 @@ $("#subtitles-form").addEventListener("submit", event => {
     const body = new FormData(form);
     if (timeline) body.delete("mode");
     const project = await api(`/api/projects/${encodeURIComponent(state.project.id)}/${timeline ? "timeline" : "subtitles"}`, { method: "POST", body });
-    state.project = normalizeProject(project); state.dirty = false;
+    openProjectEditor(project);
     renderProject(); updateSummary(project); $("#subtitles-dialog").close(); form.reset(); updateSubtitleMode(); toast(timeline ? "时间轴已导入，请核对角色并绑定音色。" : "字幕已导入");
   });
 });

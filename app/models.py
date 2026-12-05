@@ -58,6 +58,11 @@ class ProjectUpdate(BaseModel):
     speakers: list[Speaker] | None = Field(default=None, max_length=200)
 
 
+class SegmentEdits(BaseModel):
+    revision: int
+    segments: list[Segment] = Field(min_length=1, max_length=20000)
+
+
 class SettingsUpdate(BaseModel):
     base_url: str = "https://api.openai.com/v1"
     translation_model: str = Field(default="gpt-4o-mini", min_length=1, max_length=100)

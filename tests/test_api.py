@@ -75,6 +75,59 @@ def test_review_preserves_only_server_clip(api, project):
     assert segment["generated_duration_ms"] == 1000
 
 
+def test_patch_saves_only_changed_cues_and_keeps_legacy_project_access(api, project):
+    first = project["segments"][0]
+    first.update(source_end_ms=3000, movie_clip_stamp="server-only", flags=["配音超窗", "试听复核"])
+    second = {**first, "id": "s2", "start_ms": 5000, "end_ms": 9000, "source_end_ms": 8000,
+              "audio_url": main.file_url(project["id"], "clips/old/s2.wav"), "clip_file": "clips/old/s2.wav"}
+    project["segments"].append(second)
+    project["outputs"] = [{"name": "dubbing.wav"}]
+    store.save(project)
+
+    endpoint = f"/api/projects/{project['id']}"
+    edited = {**first, "translation": "更新译文", "audio_url": "/forged.wav", "clip_file": "../private/file.wav"}
+    payload = {"revision": project["revision"], "segments": [edited]}
+    response = api.patch(endpoint + "/segments", json=payload)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert set(result) == {"revision", "updated_at", "segments"}
+    assert result["revision"] == project["revision"] + 1
+    changed, = result["segments"]
+    assert changed["translation"] == "更新译文" and changed["status"] == "review"
+    assert changed["audio_url"] is None and changed["generated_duration_ms"] is None
+    assert "clip_file" not in changed and "movie_clip_stamp" not in changed
+    assert changed["source_end_ms"] == 3000 and changed["flags"] == ["试听复核"]
+    assert api.patch(endpoint + "/segments", json=payload).status_code == 409
+
+    saved = api.get(endpoint).json()
+    assert saved["segments"][0] == changed and saved["outputs"] == []
+    assert store.read(project["id"])["segments"][1] == second
+    assert api.put(endpoint, json={"revision": result["revision"], "name": "Legacy full save"}).status_code == 200
+
+
+def test_patch_resorts_timed_cue_and_rejects_invalid_rows_atomically(api, project):
+    first = project["segments"][0]
+    first["source_end_ms"] = 3500
+    project["segments"].append({**first, "id": "s2", "start_ms": 5000, "end_ms": 7000, "source_end_ms": 7000})
+    store.save(project)
+    endpoint = f"/api/projects/{project['id']}/segments"
+    edit = {**first, "start_ms": 8000, "end_ms": 9000}
+
+    invalid = ({**edit, "id": "unknown"}, {**edit, "speaker_id": "unknown"}, {**edit, "end_ms": 20000}, edit)
+    for bad in invalid:
+        response = api.patch(endpoint, json={"revision": project["revision"], "segments": [edit, bad]})
+        assert response.status_code == 400
+        saved = store.read(project["id"])
+        assert saved["revision"] == project["revision"]
+        assert [segment["id"] for segment in saved["segments"]] == ["s1", "s2"]
+
+    response = api.patch(endpoint, json={"revision": project["revision"], "segments": [edit]})
+    assert response.status_code == 200, response.text
+    assert [segment["id"] for segment in store.read(project["id"])["segments"]] == ["s2", "s1"]
+    changed, = response.json()["segments"]
+    assert "source_end_ms" not in changed
+
+
 @pytest.mark.parametrize("failed", [False, True])
 def test_job_progress_is_live_without_rewriting_project(api, project, monkeypatch, failed):
     job_started = threading.Event()
@@ -116,6 +169,7 @@ def test_job_progress_is_live_without_rewriting_project(api, project, monkeypatc
         assert current["revision"] == response.json()["revision"]
         assert path.read_bytes() == saved_start
         assert api.put(endpoint, json={"revision": current["revision"], "name": "blocked"}).status_code == 409
+        assert api.patch(endpoint + "/segments", json={"revision": current["revision"], "segments": current["segments"]}).status_code == 409
         assert api.post(endpoint + "/translate").status_code == 409
     finally:
         allow_progress.set()

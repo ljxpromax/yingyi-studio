@@ -36,7 +36,8 @@
       <section class="movie-flow" aria-labelledby="movie-flow-title">
         <div class="movie-flow-copy"><span class="eyebrow">第一阶段 · 英文电影转中文</span><h2 id="movie-flow-title">原电影画面 + 普通中文配音</h2><p id="movie-flow-description">自动识别英文、翻译成简体中文、生成配音并合成 MP4。完成后直接播放或下载。</p><div class="movie-presets"><span>简体中文</span><span>本地系统声音</span><span>MP4 视频</span><span>保留对白时间轴</span></div></div>
         <div class="movie-flow-actions"><button class="button button-dark" id="chinese-movie-button" data-action="chinese-movie"><span data-icon="film"></span><span id="chinese-movie-button-label">导入英文电影</span><span data-icon="arrow-right"></span></button><span id="movie-flow-hint">导入后即可一键生成</span></div>
-        <p class="movie-limit">当前生成机器翻配初稿，需听审。中文配音替换整条原声，原片音乐和音效暂不保留。人物语气、音色模拟放在第二阶段。</p>
+        <div id="background-controls" class="background-controls hidden"><span id="background-track-info"></span><button class="text-button" id="background-audio-button" data-action="background-audio">添加背景音轨</button><button class="text-button hidden" id="remove-background-button" data-action="remove-background">移除</button></div>
+        <p class="movie-limit">生成机器翻配初稿，需听审。可给角色选择中文系统声音，也可混入单独准备的无对白背景音轨。</p>
       </section>
       <nav class="workflow" aria-label="配音工作流程">
         <button class="workflow-step active" data-action="transcribe" id="workflow-source" disabled><span class="step-number">01</span><span><b>英文对白识别</b><small>保留原片时间轴</small></span><span class="step-check" data-icon="check"></span></button>
@@ -49,7 +50,7 @@
       </nav>
 
       <div class="job-panel hidden" id="job-panel" role="status" aria-live="polite">
-        <span class="job-spinner" id="job-spinner"></span><div class="job-copy"><b id="job-label">正在处理</b><span id="job-message"></span></div><span id="job-percent"></span><div class="job-track"><span id="job-progress"></span></div>
+        <span class="job-spinner" id="job-spinner"></span><div class="job-copy"><b id="job-label">正在处理</b><span id="job-message"></span><button class="text-button hidden" id="job-edit-overflow" data-action="edit-overflow">定位超窗台词</button></div><span id="job-percent"></span><div class="job-track"><span id="job-progress"></span></div>
       </div>
       <div id="connection-error" class="notice hidden" role="alert"></div>
 
@@ -87,6 +88,16 @@
             <div class="panel-header script-header"><div class="section-title"><span class="green-tick"></span><h2 id="script-title">双语台词</h2><span class="count-pill" id="segment-count">0</span></div><div class="script-tools"><button class="text-button" id="import-subtitles-button" data-action="subtitles" disabled><span data-icon="file"></span> 字幕 / JSON</button><button class="text-button" id="add-segment-button" data-action="add-segment" disabled><span data-icon="plus"></span> 添加台词</button></div></div>
             <div class="script-actionbar"><span class="muted tiny" id="script-hint">按时间校审，逐句打磨表达</span><div><button class="button button-small button-white" id="transcribe-button" data-action="transcribe" disabled><span data-icon="wave"></span> 识别对白</button><button class="button button-small button-white" id="translate-button" data-action="translate" disabled><span data-icon="translate"></span> 翻译台词</button><button class="button button-small button-green" id="synthesize-button" data-action="synthesize" disabled><span data-icon="sparkles"></span> 生成配音</button></div></div>
             <div class="review-bar hidden" id="review-bar"><span id="review-summary"></span><button class="text-button" data-action="review-all" id="review-all-button"><span data-icon="check"></span> 标记全部已校审</button></div>
+            <nav class="segment-pager hidden" id="segment-pager" aria-label="台词分页">
+              <span id="segment-page-range" role="status"></span>
+              <div>
+                <button class="button button-small button-white" data-action="segment-page-current" type="button">定位到播放位置</button>
+                <button class="button button-small button-white" id="segment-page-prev" data-action="segment-page-prev" type="button">上一页</button>
+                <input id="segment-page-number" type="number" min="1" step="1" inputmode="numeric" aria-label="跳到台词页">
+                <span id="segment-page-count"></span>
+                <button class="button button-small button-white" id="segment-page-next" data-action="segment-page-next" type="button">下一页</button>
+              </div>
+            </nav>
             <div class="script-columns" aria-hidden="true"><span>时间 / 人物</span><span>英文原文 <b>EN</b></span><span id="translation-column-label">中文译文 <b>ZH</b></span><span></span></div>
             <div id="segments" class="segments"><div class="empty-script"><span class="empty-icon" data-icon="captions"></span><b>每一句对白，都值得认真表达</b><p>识别视频中的英文对白，或导入现有的字幕开始校审。</p></div></div>
           </section>
@@ -96,7 +107,7 @@
         <aside class="voices-column">
           <section class="panel voices-panel" aria-labelledby="voices-title">
             <div class="panel-header"><div class="section-title"><h2 id="voices-title">人物与音色</h2><span class="count-pill" id="speaker-count">0</span></div><button class="icon-button small" data-action="add-speaker" id="add-speaker-button" aria-label="添加人物" disabled><span data-icon="plus"></span></button></div>
-            <div class="voice-intro">当前阶段使用普通中文系统声音。<br>以下设置供逐句修订时调整。</div>
+            <div class="voice-intro">一键成片会使用各角色选定的本机中文系统声音。未选定时使用同一个默认声音。</div>
             <div id="speakers" class="speakers"><div class="empty-voices"><div class="empty-avatar-group"><span data-icon="user"></span><span data-icon="user"></span><span data-icon="user"></span></div><b>等待故事中的人物</b><p>识别后查看说话人，<br>为他们绑定专属音色。</p></div></div>
             <div class="voice-note"><span data-icon="shield"></span><p>用声音表达，也尊重声音的主人。<br>真人音色需取得授权后使用。</p></div>
           </section>
@@ -154,9 +165,19 @@
       <div class="modal-heading"><div><span class="eyebrow">READY FOR THE WORLD</span><h2 id="export-heading">导出你的作品</h2></div><button type="button" class="icon-button" data-close aria-label="关闭"><span data-icon="x"></span></button></div>
       <label class="field">交付格式<select name="format"><option value="mp4">MP4 · 视频与中文配音</option><option value="wav">WAV · 48 kHz / 24 bit 无损音频</option><option value="m4a">M4A / AAC · 48 kHz / 192 kbps</option><option value="mp3">MP3 · 通用压缩音频</option></select></label>
       <label class="checkbox-field"><input name="stems" type="checkbox" checked><span>同时导出各人物独立音轨</span></label>
-      <div class="export-includes"><span data-icon="package"></span><div><b>每次导出，完整交付</b><p>包含 SRT / VTT 字幕、JSON 时间轴、质量报告及 ZIP 文件包。配音从视频起点开始，空白处保留静音。</p></div></div>
-      <p class="form-note">当前导出为纯配音：原视频中的英文对白、音乐和音效不会混入配音轨。MP4 使用原画面与新配音。</p>
+      <div class="export-includes"><span data-icon="package"></span><div><b>交付文件</b><p>包含 SRT / VTT 字幕、JSON 时间轴、质量报告及 ZIP 文件包。配音从视频起点开始。</p></div></div>
+      <p class="form-note" id="export-audio-note">MP4 使用原画面与新配音。可添加独立的音乐和音效轨。</p>
       <div class="form-error hidden" role="alert"></div><div class="modal-actions"><button type="button" class="button button-white" data-close>取消</button><button type="submit" class="button button-green"><span data-icon="download"></span> 开始导出</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="background-dialog" aria-labelledby="background-heading">
+    <form id="background-form">
+      <div class="modal-heading"><h2 id="background-heading">音乐与音效轨</h2><button type="button" class="icon-button" data-close aria-label="关闭"><span data-icon="x"></span></button></div>
+      <label class="field">独立音频文件<input name="file" type="file" accept=".wav,.mp3,.m4a,.aac,.flac,.ogg,.opus" required><small>从视频起点对齐。短于视频的部分保持静音，超出片尾的部分会裁掉。</small></label>
+      <label class="field">背景音量（dB）<input name="gain_db" type="number" min="-30" max="0" step="1" value="-12" required></label>
+      <label class="checkbox-field"><input name="rights_confirmed" type="checkbox" value="true" required><span>我有权使用此独立音轨，且音轨不含原片对白。</span></label>
+      <div class="form-error hidden" role="alert"></div><div class="modal-actions"><button type="button" class="button button-white" data-close>取消</button><button type="submit" class="button button-green">保存背景音轨</button></div>
     </form>
   </dialog>
 

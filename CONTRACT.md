@@ -28,6 +28,7 @@ Always include narrator speaker `{id:"narrator",name:"旁白",color:"#94a3b8",vo
 - GET /api/projects/{id} -> Project
 - GET /api/projects/{id}/job -> {status,action,progress,message,error,stage?}
 - PUT /api/projects/{id} JSON {revision, name?,target_language?,segments?,speakers?} -> Project (409 if stale or job running)
+- PATCH /api/projects/{id}/segments JSON {revision,segments} -> {revision,updated_at,segments}. Updates only the supplied existing cues and returns their saved state. Uses the same revision and job checks as PUT.
 - POST /api/projects/{id}/transcribe JSON {provider?} -> Project (starts job)
 - POST /api/projects/{id}/translate -> Project (starts job)
 - POST /api/projects/{id}/synthesize JSON {segment_ids?:[]} -> Project (starts job, all if omitted)

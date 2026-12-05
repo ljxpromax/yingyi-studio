@@ -274,7 +274,9 @@ def test_local_asr_passes_normalized_numpy_audio_without_pyav(monkeypatch, tmp_p
     monkeypatch.setattr(providers, "_WHISPER_MODELS", {})
     monkeypatch.setattr(providers.media, "extract_audio", extract)
     monkeypatch.setitem(sys.modules, "faster_whisper", types.SimpleNamespace(WhisperModel=FakeModel))
-    result = providers.transcribe(tmp_path / "source.mp4", tmp_path,
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"fixture")
+    result = providers.transcribe(source, tmp_path,
                                   {"asr_provider": "local"}, lambda *_: None)
     assert result["segments"][0]["text"] == "Hello"
     assert result["segments"][0]["speaker_id"] == "narrator"
@@ -373,11 +375,69 @@ def test_local_asr_stitches_overlapping_windows_without_duplicate_words(monkeypa
     monkeypatch.setattr(providers.media, "extract_audio", extract)
     monkeypatch.setitem(sys.modules, "faster_whisper", types.SimpleNamespace(WhisperModel=FakeModel))
     completions = []
-    result = providers.transcribe(tmp_path / "source.mp4", tmp_path,
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"fixture")
+    result = providers.transcribe(source, tmp_path,
                                   {"asr_provider": "local"}, lambda done, _: completions.append(done))
     assert calls == [48000, 48000]
     assert [(s["start_ms"], s["end_ms"], s["text"]) for s in result["segments"]] == [
         (1700, 2400, "Hello there."),
     ]
     assert completions == sorted(completions)
+    assert (providers._asr_resume_dir(tmp_path) / "chunk-0001.json").is_file()
+    providers.clear_local_asr_checkpoints(tmp_path)
     assert not list((tmp_path / "work").iterdir())
+
+
+@pytest.mark.parametrize("change", ["none", "source", "model", "corrupt_chunk"])
+def test_local_asr_resumes_complete_windows_and_validates_checkpoints(monkeypatch, tmp_path, change):
+    monkeypatch.setattr(providers, "_LOCAL_CORE_SECONDS", 2)
+    monkeypatch.setattr(providers, "_LOCAL_OVERLAP_SECONDS", 1)
+    monkeypatch.setattr(providers, "_has_module", lambda _: True)
+    monkeypatch.setattr(providers, "_WHISPER_MODELS", {})
+    calls, extracts = [], []
+    fail_second = True
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"fixture")
+
+    def extract(_source, target):
+        extracts.append(target)
+        with wave.open(str(target), "wb") as wav:
+            wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+            wav.writeframes(b"\0\0" * 16000 + b"\0\x40" * 48000)
+
+    class FakeModel:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def transcribe(self, audio, **_kwargs):
+            nonlocal fail_second
+            marker = float(audio[0])
+            calls.append(marker)
+            if marker and fail_second:
+                fail_second = False
+                raise RuntimeError("interrupted during the second chunk")
+            start, end, text = (1.4, 1.8, "Second.") if marker else (.4, .8, "First.")
+            return iter([types.SimpleNamespace(text=text, start=start, end=end)]), None
+
+    monkeypatch.setattr(providers.media, "extract_audio", extract)
+    monkeypatch.setitem(sys.modules, "faster_whisper", types.SimpleNamespace(WhisperModel=FakeModel))
+    settings = {"asr_provider": "local"}
+    with pytest.raises(providers.ProviderError, match="本地识别失败"):
+        providers.transcribe(source, tmp_path, settings, lambda *_: None)
+    cached_file = providers._asr_resume_dir(tmp_path) / "chunk-0000.json"
+    assert cached_file.is_file()
+    assert not cached_file.with_name("chunk-0001.json").exists()
+
+    if change == "source":
+        source.write_bytes(b"changed fixture")
+    elif change == "model":
+        settings["whisper_model"] = "tiny.en"
+    elif change == "corrupt_chunk":
+        cached_file.write_text('{"key":', encoding="utf-8")
+
+    providers._WHISPER_MODELS.clear()  # Simulate a fresh backend process.
+    result = providers.transcribe(source, tmp_path, settings, lambda *_: None)
+    assert [(s["start_ms"], s["text"]) for s in result["segments"]] == [(400, "First."), (2400, "Second.")]
+    assert calls == ([0, .5, .5] if change == "none" else [0, .5, 0, .5])
+    assert len(extracts) == (2 if change in {"source", "model"} else 1)
