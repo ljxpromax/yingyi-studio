@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import html
 import math
@@ -32,6 +33,11 @@ _BACKGROUND_INPUT_OPTIONS = (
 )
 _MAX_PCM = 8_388_607
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_MP4_VIDEO_CACHE = ".dubbing-video-cache.json"
+_MP4_VIDEO_REVISION = 1
+_MP4_LOCAL_INPUT = ("-protocol_whitelist", "file", "-f", "mov", "-enable_drefs", "0")
+_MP4_VIDEO_ENCODE = ("-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+                     "-pix_fmt", "yuv420p", "-fps_mode:v", "passthrough")
 
 
 class MediaError(RuntimeError):
@@ -531,11 +537,132 @@ def _filter_path(path: Path) -> str:
     return "'" + str(path.resolve()).replace("\\", "/").replace(":", "\\:").replace("'", "\\'") + "'"
 
 
-def _drawtext(textfile: Path, size: int, x: str, y: str, extra: str = "") -> str:
+def _drawtext(textfile: Path, size: int, x: str, y: str, extra: str = "", *, font: Path | None = None) -> str:
     return (
-        f"drawtext=fontfile={_filter_path(_font())}:textfile={_filter_path(textfile)}:"
+        f"drawtext=fontfile={_filter_path(font or _font())}:textfile={_filter_path(textfile)}:"
         f"fontsize={size}:fontcolor=white:x={x}:y={y}" + (f":{extra}" if extra else "")
     )
+
+
+def _media_file_stamp(path: Path) -> list[int]:
+    info = path.stat()
+    return [info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_dev, info.st_ino]
+
+
+def _media_fingerprint(path: Path) -> dict:
+    stamp = _media_file_stamp(path)
+    with path.open("rb") as file:
+        digest = hashlib.file_digest(file, "sha256").hexdigest()
+    if _media_file_stamp(path) != stamp:
+        raise OSError("Media changed during fingerprinting.")
+    return {"stamp": stamp, "sha256": digest}
+
+
+def _mp4_timescale(time_base: object) -> str:
+    match = re.fullmatch(r"1/([1-9][0-9]{0,9})", time_base) if isinstance(time_base, str) else None
+    if not match or int(match[1]) > 2**31 - 1:
+        raise MediaError("中文版 MP4 的视频时间轴无法验证。")
+    return match[1]
+
+
+def _mp4_video_track(path: Path) -> dict:
+    streams = _probe_details(path, input_options=_MP4_LOCAL_INPUT)["streams"]
+    if [stream.get("codec_name") for stream in streams] != ["h264", "aac", "mov_text"]:
+        raise MediaError("中文版 MP4 的视频、配音或字幕轨无效。")
+    video = streams[0]
+    _mp4_timescale(video.get("time_base"))
+    if video.get("start_pts") != 0 or not video.get("duration_ts") or not video.get("nb_frames"):
+        raise MediaError("中文版 MP4 的视频时间轴无法验证。")
+    return {key: video.get(key) for key in (
+        "time_base", "start_pts", "duration_ts", "nb_frames", "avg_frame_rate", "r_frame_rate",
+        "width", "height", "sample_aspect_ratio", "display_aspect_ratio", "pix_fmt",
+        "color_range", "color_space", "color_transfer", "color_primaries", "chroma_location",
+    )}
+
+
+def _render_mp4(source: Path, master: Path, subtitles: Path, output: Path,
+                media: dict, language: str, language_code: str) -> tuple[dict, dict] | None:
+    executable = _tool("ffmpeg")
+    font = _font()
+    duration_ms = media["duration_ms"]
+    folder = source.parent
+    notice_text = "AI 合成配音"
+    font_size = max(14, round(media["height"] * 0.026))
+    x, y = "w-tw-20", "20"
+    box = "box=1:boxcolor=black@0.55:boxborderw=8"
+    normalize_pts = "setpts=PTS-STARTPTS"
+    pad = "pad=ceil(iw/2)*2:ceil(ih/2)*2"
+    timeout = max(3600, duration_ms // 500)
+    audio_and_subtitles = [
+        "-c:a", "aac", "-b:a", "192k", "-ar", str(SAMPLE_RATE),
+        "-metadata:s:a:0", f"language={language_code}",
+        "-c:s", "mov_text", "-metadata:s:s:0", f"language={language_code}",
+        "-metadata:s:s:0", "title=中文字幕" if language == "zh" else "title=Translated subtitles",
+        "-disposition:s:0", "default",
+        "-t", f"{duration_ms / 1000:.3f}", "-movflags", "+faststart",
+        "-metadata", f"comment={SYNTHESIS_NOTICE}", str(output),
+    ]
+    ffmpeg = [executable, "-hide_banner", "-loglevel", "error", "-y"]
+    inputs_and_maps = [
+        "-i", str(master), "-i", str(subtitles),
+        "-map", "0:v:0", "-map", "1:a:0", "-map", "2:s:0", "-map_metadata", "-1",
+    ]
+    key = None
+    try:
+        key = {
+            "version": _MP4_VIDEO_REVISION,
+            "source_name": source.name, "source": _media_fingerprint(source), "duration_ms": duration_ms,
+            "font": {"path": str(font.resolve()), **_media_fingerprint(font)},
+            "ffmpeg": {"path": str(Path(executable).resolve()), "stamp": _media_file_stamp(Path(executable))},
+            "render": [notice_text, font_size, x, y, box, normalize_pts, pad, *_MP4_VIDEO_ENCODE],
+        }
+    except OSError:
+        pass
+
+    previous = folder / output.name
+    marker = folder / _MP4_VIDEO_CACHE
+    if key is not None and not marker.is_symlink() and not previous.is_symlink():
+        try:
+            with marker.open("rb") as file:
+                cache = json.loads(file.read(16_384))
+            if isinstance(cache, dict) and cache.get("key") == key and cache.get("output") == _media_fingerprint(previous):
+                track = cache["track"]
+                timescale = _mp4_timescale(track["time_base"])
+                # Only the already marked video is reused. Dialogue and subtitles
+                # are rebuilt from the current project and explicitly mapped.
+                _run([*ffmpeg, "-xerror", *_MP4_LOCAL_INPUT, "-i", str(previous), *inputs_and_maps,
+                      "-c:v", "copy", "-copytb", "1", "-video_track_timescale", timescale,
+                      *audio_and_subtitles], timeout=timeout)
+                if _mp4_video_track(output) == track and _media_file_stamp(source) == key["source"]["stamp"]:
+                    return key, track
+        except (KeyError, TypeError, ValueError, OSError, MediaError):
+            pass  # Cache is optional. Preserve original encoding behavior.
+
+    notice = output.parent / "notice.txt"
+    notice.write_text(notice_text, encoding="utf-8")
+    overlay = _drawtext(notice, font_size, x, y, box, font=font)
+    _run([*ffmpeg, "-i", str(source), *inputs_and_maps,
+          "-vf", f"{normalize_pts},{overlay},{pad}",
+          *_MP4_VIDEO_ENCODE, *audio_and_subtitles], timeout=timeout)
+    if key is not None:
+        try:
+            return key, _mp4_video_track(output)
+        except (KeyError, TypeError, ValueError, OSError, MediaError):
+            pass
+    return None
+
+
+def _save_mp4_video_cache(cache: tuple[dict, dict], source: Path, output: Path, workspace: Path) -> None:
+    key, track = cache
+    try:
+        if _media_file_stamp(source) != key["source"]["stamp"]:
+            return
+        temporary = workspace / _MP4_VIDEO_CACHE
+        temporary.write_text(json.dumps({"key": key, "track": track, "output": _media_fingerprint(output)}),
+                             encoding="utf-8")
+        os.replace(temporary, output.parent / _MP4_VIDEO_CACHE)
+    except OSError:
+        pass  # A successful delivery does not depend on writable cache metadata.
 
 
 def _tagged_wav(source: Path, output: Path) -> None:
@@ -659,6 +786,7 @@ def render_exports(
         language_code = {"zh": "chi", "en": "eng", "ja": "jpn", "ko": "kor",
                          "fr": "fra", "de": "deu", "es": "spa"}.get(language, "und")
         output = workspace / f"dubbing.{format}"
+        video_cache = None
         if format == "wav":
             _tagged_wav(master, output)
         elif format in {"m4a", "mp3"}:
@@ -671,28 +799,7 @@ def render_exports(
         else:
             if not media["width"]:
                 raise MediaError("素材没有视频画面，无法导出 MP4。")
-            notice = workspace / "notice.txt"
-            notice.write_text("AI 合成配音", encoding="utf-8")
-            font_size = max(14, round(media["height"] * 0.026))
-            overlay = _drawtext(
-                notice, font_size, "w-tw-20", "20",
-                "box=1:boxcolor=black@0.55:boxborderw=8",
-            )
-            _run([
-                _tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y",
-                "-i", str(source), "-i", str(master), "-i", str(target_subtitles),
-                "-map", "0:v:0", "-map", "1:a:0", "-map", "2:s:0", "-map_metadata", "-1",
-                "-vf", f"setpts=PTS-STARTPTS,{overlay},pad=ceil(iw/2)*2:ceil(ih/2)*2",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
-                "-fps_mode:v", "passthrough",
-                "-c:a", "aac", "-b:a", "192k", "-ar", str(SAMPLE_RATE),
-                "-metadata:s:a:0", f"language={language_code}",
-                "-c:s", "mov_text", "-metadata:s:s:0", f"language={language_code}",
-                "-metadata:s:s:0", "title=中文字幕" if language == "zh" else "title=Translated subtitles",
-                "-disposition:s:0", "default",
-                "-t", f"{duration_ms / 1000:.3f}", "-movflags", "+faststart",
-                "-metadata", f"comment={SYNTHESIS_NOTICE}", str(output),
-            ], timeout=max(3600, duration_ms // 500))
+            video_cache = _render_mp4(source, master, target_subtitles, output, media, language, language_code)
         files.append((output, "video" if format == "mp4" else "audio"))
         for role, role_path in role_paths.items():
             target = workspace / f"speaker-{role}.wav"
@@ -801,6 +908,8 @@ def render_exports(
             target = folder / path.name
             os.replace(path, target)
             outputs.append({"name": target.name, "kind": kind, "size": target.stat().st_size})
+        if video_cache is not None:
+            _save_mp4_video_cache(video_cache, source, folder / output.name, workspace)
         return outputs
 
 
